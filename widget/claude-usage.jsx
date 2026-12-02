@@ -119,10 +119,11 @@ const CLAUDE_OFF_STALE_MS = 24 * 3600 * 1000;
  * an expired cookie, and the existing stale badge must stay loud about that.
  * `now` is passed in so the rule is testable.
  */
-function claudeOffReason({ poller, noCache, fetchedAt, hasGemini, now }) {
+function claudeOffReason({ poller, noCache, source, fetchedAt, hasGemini, now }) {
   if (!hasGemini) return null;
-  if (poller === "unloaded") return "poller_unloaded";
   if (noCache) return "no_cache";
+  if (source === "manual") return null;
+  if (poller === "unloaded") return "poller_unloaded";
   if (poller === "loaded") return null;
   const fetched = Date.parse(fetchedAt ?? "");
   if (Number.isFinite(fetched) && now - fetched > CLAUDE_OFF_STALE_MS) return "stale_off";
@@ -810,6 +811,7 @@ export const render = ({ output }) => {
   const claudeOff = claudeOffReason({
     poller: pollerStateFor(pollerRaw),
     noCache,
+    source: cache?.source,
     fetchedAt: cache?.fetched_at,
     hasGemini: geminiVisible(stats?.gemini),
     now: Date.now(),

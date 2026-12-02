@@ -54,7 +54,9 @@ const base = { poller: "loaded", noCache: false, fetchedAt: hoursAgo(0.1), hasGe
 const cases = [
   ["healthy: loaded poller, fresh cache", {}, null],
   ["poller unloaded, fresh cache", { poller: "unloaded" }, "poller_unloaded"],
-  ["poller unloaded, no cache", { poller: "unloaded", noCache: true, fetchedAt: undefined }, "poller_unloaded"],
+  ["poller unloaded, no cache", { poller: "unloaded", noCache: true, fetchedAt: undefined }, "no_cache"],
+  ["manual entry with poller unloaded stays visible", { poller: "unloaded", source: "manual" }, null],
+  ["manual entry with poller unknown and 25h old stays visible", { poller: "unknown", source: "manual", fetchedAt: hoursAgo(25) }, null],
   ["cache missing, poller loaded", { noCache: true, fetchedAt: undefined }, "no_cache"],
   ["cache missing, poller unknown", { poller: "unknown", noCache: true, fetchedAt: undefined }, "no_cache"],
   ["poller loaded but failing for a week: stays visible (stale badge owns it)", { fetchedAt: hoursAgo(24 * 7) }, null],
