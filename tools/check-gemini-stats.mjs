@@ -227,8 +227,21 @@ try {
   check("no-estimate fallback shows tok and turns", /tok · \{turns \?\? "—"\}t/.test(comp));
   check("tooltip distinguishes default vs configured cap", src.includes('est.source === "calibrated_est"') && src.includes("default reference cap"));
   check("section hidden when brain dir absent", /if \(!gemini \|\| gemini\.status === "no_source"\) return null;/.test(src));
+  // Sum the real declarations, not the comment: margin-top + border + padding +
+  // 2 rows (top height + its margin-bottom + track) + 1 gap.
+  const rule = (sel) => {
+    const at = cssBody.indexOf(`\n${sel} {`);
+    return at < 0 ? "" : cssBody.slice(at, cssBody.indexOf("}", at));
+  };
+  const px = (body, re) => Number(body.match(re)?.[1] ?? NaN);
+  const gem = rule(".cw-gem");
+  const top = rule(".cw-gem-top");
+  const track = rule(".cw-track");
+  const rowPx = px(top, /[^-]height:\s*(\d+)px/) + px(top, /margin-bottom:\s*(\d+)px/) + px(track, /height:\s*(\d+)px/);
+  const sectionPx = px(gem, /margin:\s*(\d+)px/) + px(gem, /border-top:\s*(\d+)px/) + px(gem, /padding-top:\s*(\d+)px/) + 2 * rowPx + px(gem, /gap:\s*(\d+)px/);
+  check("CSS declarations sum to a 24px row and a 72px section", rowPx === 24 && sectionPx === 72, `row ${rowPx}, section ${sectionPx}`);
   const heightNote = cssBody.match(/section\s+is exactly (\d+)px/);
-  check("stylesheet height note says 72px", heightNote?.[1] === "72", heightNote?.[0]);
+  check("stylesheet height note agrees with the CSS sum", Number(heightNote?.[1]) === sectionPx, heightNote?.[0]);
   for (const tag of ["SPRITES", "CAT", "PROPS", "TOOLS"]) {
     const block = src.slice(src.indexOf(`/* ${tag}:BEGIN */`), src.indexOf(`/* ${tag}:END */`));
     check(`Gemini code outside the ${tag} block`, !/gem/i.test(block.replace(/data:image[^"]*/g, "")));

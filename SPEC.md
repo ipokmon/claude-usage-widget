@@ -77,7 +77,10 @@ skipping files with mtime older than 7 days drops no in-window call.
 - [x] G7: section height fixed at 48px uncalibrated (58 both caps, 53 one).
 - [x] G8: `tools/check-gemini-stats.mjs` covers G1-G6 plus no fragments and balanced backticks; all `tools/check-*.mjs` pass.
 
-### Gemini bars (2026-12-01, revises G4, G6, G7)
+### Gemini bars (2026-12-01, supersedes G4, G6, G7)
+
+G4's "absent caps -> uncalibrated", G6's "uncalibrated: no bar" and G7's
+48/53/58px heights no longer hold; B1-B6 replace them.
 
 **Decision.** Both Gemini rows always render as bars, against default
 reference caps when the user sets none. Assumption: 10M (5h) / 50M (7d)

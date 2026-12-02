@@ -8,7 +8,7 @@
 - Derived stats (2026-10-19): weekly pace line, streak, top tool (7d), peak hour (14d). Stats match an independent recount by qa-redteam. Rendered in Übersicht mirror.
 - Battery mode (2026-10-20): on battery all animations pause and the card drops its blur. Widget renderer 9.7% CPU -> 0.0-0.1%, measured with `top`; verified in the Übersicht mirror.
 - All seven checkers pass (stats, poll cadence, seasons, sprites, cat rules, power, gemini).
-- Gemini token rows (2026-12-01, branch `worktree-gemini-tokens`, not yet merged): exact 5h/7d token sums from local Antigravity transcripts, EST % only against user-set caps. Verified by `check-gemini-stats.mjs` on fixtures; NOT yet run against real transcripts or seen in the Übersicht mirror (session had no approval for either).
+- Gemini token rows (2026-12-01, branch `worktree-gemini-tokens`, not yet merged): exact 5h/7d token sums from local Antigravity transcripts, EST % only against user-set caps (superseded by Gemini bars below: default caps, always a bar). Verified by `check-gemini-stats.mjs` on fixtures; NOT yet run against real transcripts or seen in the Übersicht mirror (session had no approval for either).
 
 ## In progress
 - Gemini bars (2026-12-01, branch `worktree-gemini-bars`): both Gemini rows always render as Claude-geometry bars in cool blue, against default reference caps (10M / 50M non-cache tokens, `default_est`) unless config caps are set (`calibrated_est`). Section is 72px in every visible state; server-monitor must move `top: 306.5px` -> `378.5px`. Verified by all 7 checkers; NOT yet seen in the Übersicht mirror.
