@@ -5,7 +5,9 @@
 // poller/gemini-stats.mjs against a scratch brain dir (symlinks, stale files,
 // corrupt lines, cache hits), the default reference caps, and the widget's
 // Gemini bars (no fragments, balanced stylesheet, shared .cw-track geometry,
-// blue fill only at level ok, no fill without an estimate, 72px height note).
+// blue fill only at level ok, no fill without an estimate, 66px section), the
+// Gemini activity block, and the combined layout (title, Claude labels, four
+// bars in one stack, stats strip below them, right-aligned % column).
 //
 //   node tools/check-gemini-stats.mjs
 //
@@ -33,7 +35,8 @@ mkdirSync(process.env.CLAUDE_PROJECTS_DIR);
 const lib = await import("../poller/gemini-stats-lib.mjs");
 const scan = await import("../poller/gemini-stats.mjs");
 const { runStatsIfDue } = await import("../poller/stats.mjs");
-const { parseGeminiTranscript, windowTotals, readCalibration, estimateFor, capFor, DEFAULT_CAPS, WINDOW_5H_MS, WINDOW_7D_MS } = lib;
+const { parseGeminiTranscript, windowTotals, readCalibration, estimateFor, capFor, activityFor, DEFAULT_CAPS, WINDOW_5H_MS, WINDOW_7D_MS } = lib;
+const { localDateKey, recentDateKeys } = await import("../poller/stats-lib.mjs");
 
 let failed = 0;
 function check(name, ok, detail = "") {
@@ -44,8 +47,18 @@ function check(name, ok, detail = "") {
 const H = 3600 * 1000;
 const NOW = Math.floor(Date.now() / 1000) * 1000;
 const iso = (ms) => new Date(ms).toISOString().replace(".000Z", "Z");
-const planner = (ms, inp, cr, out, step = 0) =>
-  JSON.stringify({ step_index: step, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", created_at: iso(ms), input_tokens: inp, cache_read_tokens: cr, output_tokens: out });
+const planner = (ms, inp, cr, out, step = 0, toolNames = []) =>
+  JSON.stringify({
+    step_index: step,
+    source: "MODEL",
+    type: "PLANNER_RESPONSE",
+    status: "DONE",
+    created_at: iso(ms),
+    input_tokens: inp,
+    cache_read_tokens: cr,
+    output_tokens: out,
+    ...(toolNames.length ? { tool_calls: toolNames.map((name) => ({ name, args: {} })) } : {}),
+  });
 const other = (ms) => JSON.stringify({ step_index: 0, type: "USER_INPUT", created_at: iso(ms), content: "hi" });
 
 try {
@@ -53,7 +66,7 @@ try {
   console.log("parse");
   const text = [
     other(NOW - H),
-    planner(NOW - H, 100, 50, 10),
+    planner(NOW - H, 100, 50, 10, 0, ["run_command", "read_file"]),
     "{not json",
     JSON.stringify({ type: "PLANNER_RESPONSE", created_at: iso(NOW), input_tokens: 5, output_tokens: 1 }), // no cache_read
     JSON.stringify({ type: "PLANNER_RESPONSE", created_at: "garbage", input_tokens: 5, cache_read_tokens: 0, output_tokens: 1 }),
@@ -65,6 +78,23 @@ try {
   check("keeps only PLANNER_RESPONSE with valid counts", p.entries.length === 2, JSON.stringify(p));
   check("corrupt lines counted, not fatal", p.badLines === 2, p.badLines);
   check("missing/negative/undated counts are skipped, not zeroed", p.incomplete === 3, p.incomplete);
+  check("every dated turn is activity, even with unusable counts", p.replies.length === 4, JSON.stringify(p.replies));
+  check("each tool_calls entry is one tool call", JSON.stringify(p.tools.map((t) => t[1])) === '["run_command","read_file"]', JSON.stringify(p.tools));
+
+  // --- activity (combined streak / top tool / peak hour inputs) ----------------
+  console.log("activity");
+  const DAY = 24 * H;
+  const act = activityFor(
+    [NOW - H, NOW - H, NOW - 5 * DAY, NOW - 20 * DAY, NOW + H],
+    [[NOW - H, "run_command"], [NOW - 3 * DAY, "run_command"], [NOW - 5 * DAY, "edit_file"], [NOW - 9 * DAY, "read_file"], [NOW + H, "swarm"]],
+    NOW
+  );
+  const in14 = new Set(recentDateKeys(NOW, 14));
+  const wantDates = [...new Set([NOW - H, NOW - 5 * DAY].map(localDateKey))].sort();
+  check("active dates: last 14 local dates only, future excluded", JSON.stringify(act.active_dates) === JSON.stringify(wantDates), JSON.stringify(act.active_dates));
+  check("14d hourly histogram counts every in-window turn", act.replies_14d === 3 && act.hour_counts_14d.length === 24 && act.hour_counts_14d[new Date(NOW - H).getHours()] >= 2, JSON.stringify(act.hour_counts_14d));
+  check("7d tool counts keep raw names; 9-day-old and future calls excluded", JSON.stringify(act.tool_counts_7d) === '{"run_command":2,"edit_file":1}' && act.tool_calls_7d === 3, JSON.stringify(act.tool_counts_7d));
+  check("first_complete_day is the oldest of the 14 local dates", act.first_complete_day === recentDateKeys(NOW, 14)[13] && in14.has(act.first_complete_day));
 
   // --- windows ---------------------------------------------------------------
   console.log("windows");
@@ -129,10 +159,15 @@ try {
     writeFileSync(f, `${lines.join("\n")}\n`);
     return f;
   };
-  const fileA = session("a", [other(NOW - H), planner(NOW - H, 1000, 500, 100, 1), planner(NOW - 30 * 24 * H, 1, 1, 1, 2)]);
-  session("e", [planner(NOW - 2 * 24 * H, 3000, 0, 300, 1), "{broken"]);
-  const fileOld = session("old", [planner(NOW - 10 * 24 * H, 7777, 0, 7, 1)]);
-  const oldT = (NOW - 8 * 24 * H) / 1000;
+  const fileA = session("a", [other(NOW - H), planner(NOW - H, 1000, 500, 100, 1, ["run_command"]), planner(NOW - 30 * 24 * H, 1, 1, 1, 2)]);
+  session("e", [planner(NOW - 2 * 24 * H, 3000, 0, 300, 1, ["edit_file", "run_command"]), "{broken"]);
+  // Last touched 10 days ago: outside both token windows, inside the 14-day
+  // activity window, so it is opened for the peak hour and streak only.
+  const fileMid = session("mid", [planner(NOW - 10 * 24 * H, 5555, 0, 5, 1, ["read_file"])]);
+  const midT = (NOW - 10 * 24 * H) / 1000;
+  utimesSync(fileMid, midT, midT);
+  const fileOld = session("old", [planner(NOW - 15 * 24 * H, 7777, 0, 7, 1)]);
+  const oldT = (NOW - 15 * 24 * H) / 1000;
   utimesSync(fileOld, oldT, oldT);
   symlinkSync(join(BRAIN, "a"), join(BRAIN, "linked-dir")); // whole session dir is a link
   const cLogs = join(BRAIN, "c", ".system_generated", "logs");
@@ -149,11 +184,21 @@ try {
   check("first run: no error", err === null && g?.status === "ok", err ?? JSON.stringify(g));
   check("Claude stats keys preserved in stats.json", stats.streak?.days === 4, JSON.stringify(stats.streak));
   check("symlinked dir and symlinked transcript both skipped", g.scanned.symlinks_skipped === 2, JSON.stringify(g.scanned));
-  check("file older than 7d skipped by mtime, never opened", g.scanned.skipped_old === 1 && g.scanned.files === 2, JSON.stringify(g.scanned));
+  check("file older than 14d skipped by mtime, never opened; 10-day-old file listed", g.scanned.skipped_old === 1 && g.scanned.files === 3, JSON.stringify(g.scanned));
   check("corrupt JSONL line counted, rest of file used", g.scanned.bad_lines === 1, g.scanned.bad_lines);
-  check("first run parses both files", g.scanned.reparsed === 2, g.scanned.reparsed);
+  check("first run parses all three files", g.scanned.reparsed === 3, g.scanned.reparsed);
   check("5h: only session a's recent call (no double count via links)", g.w5h.turns === 1 && g.w5h.non_cache_tokens === 1100 && g.w5h.total_tokens === 1600, JSON.stringify(g.w5h));
-  check("7d: a + e, 30-day-old call excluded", g.w7d.turns === 2 && g.w7d.non_cache_tokens === 4400, JSON.stringify(g.w7d));
+  check("7d: a + e, 10- and 30-day-old calls excluded", g.w7d.turns === 2 && g.w7d.non_cache_tokens === 4400, JSON.stringify(g.w7d));
+  check(
+    "activity: 14d turns include the 10-day-old file, not the 30-day-old call",
+    g.activity?.replies_14d === 3 && g.activity.active_dates.includes(localDateKey(NOW - 10 * 24 * H)) && g.activity.partial === false,
+    JSON.stringify(g.activity)
+  );
+  check(
+    "activity: 7d tool counts from tool_calls, 10-day-old call excluded",
+    g.activity?.tool_counts_7d?.run_command === 2 && g.activity.tool_counts_7d.edit_file === 1 && !("read_file" in g.activity.tool_counts_7d),
+    JSON.stringify(g.activity?.tool_counts_7d)
+  );
   check("no config: both windows estimated against default caps", g.calibration === null && g.est_5h.status === "ok" && g.est_5h.source === "default_est" && g.est_5h.cap === 10_000_000 && g.est_7d.source === "default_est" && g.est_7d.cap === 50_000_000, JSON.stringify(g.est_5h));
   check("default 5h estimate: 1100 of 10M rounds to 0%", g.est_5h.pct === 0 && g.est_5h.used === 1100, JSON.stringify(g.est_5h));
 
@@ -223,12 +268,15 @@ try {
   check("row reuses the Claude .cw-track, drawn unconditionally", /<\/div>\s*<div className="cw-track">/.test(comp) && comp.split('className="cw-track"').length === 2);
   check("fill drawn only with an estimate, as .cw-fill data-provider=gemini", /\{hasEst && \(\s*<div\s+className="cw-fill"\s+data-provider="gemini"/.test(comp));
   check("EST chip on every Gemini row", /<span className="cw-gem-label">\{row\.label\}<\/span>\s*<span className="cw-gem-chip">est<\/span>/.test(comp));
-  check("estimated value reads 'XX% · tok'", /\{est\.pct\}%<span className="cw-gem-sub"> · \{tok\}<\/span>/.test(comp));
-  check("no-estimate fallback shows tok and turns", /tok · \{turns \?\? "—"\}t/.test(comp));
+  check("row value is tokens then est % through the shared ValueGroup", /<ValueGroup tok=\{tok\} pct=\{hasEst \? est\.pct : null\} \/>/.test(comp));
+  const vg = src.slice(src.indexOf("function ValueGroup"), src.indexOf("const CLAUDE_LABELS"));
+  check("ValueGroup: tokens before the %, null % is a dash not 0%", vg.indexOf('className="cw-tok"') > 0 && vg.indexOf('className="cw-tok"') < vg.indexOf('className="cw-metric-pct"') && /typeof pct === "number" \? `\$\{pct\}%` : "—"/.test(vg));
   check("tooltip distinguishes default vs configured cap", src.includes('est.source === "calibrated_est"') && src.includes("default reference cap"));
   check("section hidden when brain dir absent", /if \(!gemini \|\| gemini\.status === "no_source"\) return null;/.test(src));
-  // Sum the real declarations, not the comment: margin-top + border + padding +
-  // 2 rows (top height + its margin-bottom + track) + 1 gap.
+  // Sum the real declarations, not the comment. The section now sits inside
+  // .cw-metrics, so it costs the stack's gap + 2 rows (top height + its
+  // margin-bottom + track) + its own inner gap, and carries no margin, rule or
+  // padding of its own.
   const rule = (sel) => {
     const at = cssBody.indexOf(`\n${sel} {`);
     return at < 0 ? "" : cssBody.slice(at, cssBody.indexOf("}", at));
@@ -237,11 +285,29 @@ try {
   const gem = rule(".cw-gem");
   const top = rule(".cw-gem-top");
   const track = rule(".cw-track");
+  const metrics = rule(".cw-metrics");
+  check("Gemini section has no margin, rule or padding of its own", /margin:\s*0;/.test(gem) && !/border|padding/.test(gem), gem);
   const rowPx = px(top, /[^-]height:\s*(\d+)px/) + px(top, /margin-bottom:\s*(\d+)px/) + px(track, /height:\s*(\d+)px/);
-  const sectionPx = px(gem, /margin:\s*(\d+)px/) + px(gem, /border-top:\s*(\d+)px/) + px(gem, /padding-top:\s*(\d+)px/) + 2 * rowPx + px(gem, /gap:\s*(\d+)px/);
-  check("CSS declarations sum to a 24px row and a 72px section", rowPx === 24 && sectionPx === 72, `row ${rowPx}, section ${sectionPx}`);
+  const sectionPx = px(metrics, /gap:\s*(\d+)px/) + 2 * rowPx + px(gem, /gap:\s*(\d+)px/);
+  check("CSS declarations sum to a 24px row and a 66px section", rowPx === 24 && sectionPx === 66, `row ${rowPx}, section ${sectionPx}`);
   const heightNote = cssBody.match(/section\s+is exactly (\d+)px/);
   check("stylesheet height note agrees with the CSS sum", Number(heightNote?.[1]) === sectionPx, heightNote?.[0]);
+
+  // Layout: all four bars in one stack, stats strip under them, % column aligned.
+  const metricsAt = src.indexOf('<div className="cw-metrics">');
+  const gemAt = src.indexOf("<GeminiSection gemini={stats?.gemini} />");
+  const statsAt = src.indexOf("<StatsRow stats={stats} />");
+  const stageAt = src.indexOf('<div className="cw-stage">');
+  const metricsClose = src.lastIndexOf("</div>", statsAt);
+  check("Gemini rows render inside .cw-metrics, after the Claude bars", metricsAt > 0 && gemAt > src.indexOf("METRIC_ORDER.map", metricsAt) && gemAt < metricsClose, `${metricsAt} ${gemAt} ${metricsClose}`);
+  check("stats strip sits below all four bars and above the room", statsAt > metricsClose && statsAt < stageAt, `${statsAt} ${stageAt}`);
+  check("title reads AI Usage", src.includes('<div className="cw-title">AI Usage</div>') && !src.includes(">Claude Usage<"));
+  check("Claude bars labelled Claude 5h / Claude 7d", src.includes('const CLAUDE_LABELS = { session: "Claude 5h", weekly: "Claude 7d" };') && src.includes("CLAUDE_LABELS[key] || m.label || key"));
+  check("Claude rows show local tokens via ValueGroup", /<ValueGroup\s+tok=\{tokWin \? fmtTokens\(tokWin\.non_cache_tokens\) : null\}\s+pct=\{pct\}/.test(src) && src.includes("stats?.claude_tokens?.[tw.key]"));
+  const pctRule = rule(".cw-metric-pct");
+  const valRule = rule(".cw-val");
+  check("% is a fixed-width right-aligned column; the group, not the %, takes margin-left: auto", /min-width:\s*\d+px/.test(pctRule) && /text-align:\s*right/.test(pctRule) && !/margin-left/.test(pctRule) && /margin-left:\s*auto/.test(valRule), `${pctRule} | ${valRule}`);
+  check("value group keeps the 12.5px line box of the bare % it replaced", /font-size:\s*12\.5px/.test(valRule) && /font-size:\s*12\.5px/.test(pctRule));
   for (const tag of ["SPRITES", "CAT", "PROPS", "TOOLS"]) {
     const block = src.slice(src.indexOf(`/* ${tag}:BEGIN */`), src.indexOf(`/* ${tag}:END */`));
     check(`Gemini code outside the ${tag} block`, !/gem/i.test(block.replace(/data:image[^"]*/g, "")));

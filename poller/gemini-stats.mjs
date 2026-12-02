@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 //
 // Gemini token totals from this Mac's Antigravity transcripts: rolling 5-hour
-// and 7-day sums of the token counts each PLANNER_RESPONSE line records.
+// and 7-day sums of the token counts each PLANNER_RESPONSE line records, plus
+// an `activity` block (active dates, 7d tool calls, 14d hourly turns) that
+// stats.mjs folds into the combined streak / top tool / peak hour.
 // Written into cache/stats.json under `gemini`, so the widget's existing `cat`
 // picks it up with no extra command.
 //
@@ -10,8 +12,8 @@
 // user cap from config.json or a default reference cap, and is labelled EST.
 //
 // COST: launchd ticks every 60s, so this must be cheap on battery. Files whose
-// mtime is older than 7 days cannot hold a call inside either window and are
-// never opened. The rest are parsed once and kept in cache/gemini-index.json
+// mtime is older than 14 days cannot hold a call inside any window (7d tokens,
+// 14d peak hour) and are never opened. The rest are parsed once and kept in cache/gemini-index.json
 // keyed by path, mtime and size; a normal run re-reads only the session file
 // being written, and a run with no live session reads no transcript at all.
 //
@@ -29,15 +31,18 @@ import {
   readCalibration,
   estimateFor,
   capFor,
+  activityFor,
   WINDOW_5H_MS,
   WINDOW_7D_MS,
+  WINDOW_14D_MS,
 } from "./gemini-stats-lib.mjs";
 
 export const BRAIN_DIR =
   process.env.CLAUDE_USAGE_GEMINI_BRAIN || join(homedir(), ".gemini", "antigravity", "brain");
 const STATS_PATH = join(dirname(CACHE_PATH), "stats.json");
 const INDEX_PATH = join(dirname(CACHE_PATH), "gemini-index.json");
-const INDEX_VERSION = 1;
+// v2 adds per-file `replies` and `tools`; a v1 index is discarded and rebuilt once.
+const INDEX_VERSION = 2;
 const TRANSCRIPT_SEGMENTS = [".system_generated", "logs", "transcript.jsonl"];
 
 /** The 5h window moves turn by turn; two minutes keeps it fresh at ~nil cost. */
@@ -54,7 +59,8 @@ function lstatOrNull(p) {
 }
 
 /**
- * Every transcript under the brain dir modified within the 7-day window.
+ * Every transcript under the brain dir modified within the 14-day activity
+ * window (the token sums only need 7 days; the combined peak hour needs 14).
  * Every path segment is lstat'ed and symlinks are SKIPPED, never followed: a
  * linked session dir would count its calls twice, and a link can point
  * anywhere on disk.
@@ -88,7 +94,7 @@ export function listGeminiTranscripts(root, now) {
     }
     if (linked) symlinks += 1;
     if (!st || linked || !st.isFile()) continue;
-    if (st.mtimeMs <= now - WINDOW_7D_MS) {
+    if (st.mtimeMs <= now - WINDOW_14D_MS) {
       skippedOld += 1;
       continue;
     }
@@ -167,10 +173,14 @@ export function computeGemini(now = Date.now()) {
   writeJsonAtomic(INDEX_PATH, { version: INDEX_VERSION, files });
 
   const entries = [];
+  const replies = [];
+  const tools = [];
   let badLines = 0;
   let incomplete = 0;
   for (const f of Object.values(files)) {
     for (const e of f.entries) entries.push(e);
+    for (const ts of f.replies) replies.push(ts);
+    for (const t of f.tools) tools.push(t);
     badLines += f.badLines;
     incomplete += f.incomplete;
   }
@@ -188,6 +198,9 @@ export function computeGemini(now = Date.now()) {
     w7d,
     est_5h: estimateFor(w5h, capFor(calibration, configError, "cap_5h_tokens")),
     est_7d: estimateFor(w7d, capFor(calibration, configError, "cap_7d_tokens")),
+    // Only an unread file can hide activity; a turn with bad token counts is
+    // still dated, so it still counts here.
+    activity: { ...activityFor(replies, tools, now), partial: missingFiles > 0 },
     scanned: {
       files: listed.files.length,
       reparsed,

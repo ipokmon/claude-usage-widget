@@ -6,11 +6,13 @@ redecorates itself every month.
 
 ```
 ┌─────────────────────────────────┐
-│  Claude Usage            ● stale│
-│  5-hour limit   resets in 2h 24m│  42%
-│  Weekly (all models)            │  13%
+│  AI Usage                ● stale│
+│  Claude 5h  resets in 2h   1.4M  42%│
+│  Claude 7d  resets in 5d   5.2M  13%│
 │  On pace for ~26% by reset      │
-│  12d     │ Bash      │ 9pm      │  <- streak / top tool / peak hour
+│  Gemini 5h EST            310k   3%│
+│  Gemini 7d EST            2.1M   4%│
+│  12d     │ Bash      │ 9pm      │  <- streak / top tool / peak hour (Claude + Gemini)
 │ ┌─────────────────────────────┐ │
 │ │  ╻    ╭─╮      ▤        ⬛  ♣ │ │  <- character stage
 │ │ ═╹════╰─╯══▬▬▬══════════════ │ │
@@ -25,14 +27,34 @@ model is no longer in use; the payload still carries that limit in its
 `limits` array if it is ever wanted back (see the filter-bracket syntax under
 setup step 6).
 
+Layout (2026-12-01): the card is titled **AI Usage**; all four bars stack
+together (`Claude 5h`, `Claude 7d` + pace line, `Gemini 5h`, `Gemini 7d`), the
+stats strip sits under them, right above the room. Every bar row ends in the
+same right-aligned column: token count, then the %, so the four percentages
+line up vertically whatever the token string's length.
+
+The token count beside a Claude bar is **this Mac's Claude Code only**
+(`claude_tokens` in `stats.json`): input + output tokens (cache reads and
+writes excluded, the same `non_cache` unit as Gemini) over the rolling
+`(now − 5h, now]` / `(now − 7d, now]`, one figure per reply (deduplicated by
+message id; a reply's lines repeat its usage, so the per-field max is used).
+The % beside it is the **account-wide** limit, so the two do not move together
+when you use claude.ai or another machine; the tooltip says so. A reply with
+no usable usage block is skipped and flags the window partial, never summed as
+0. It refreshes with the other stats, every 10 minutes.
+
 Under the bars sit four derived stats:
 
 | Stat | Definition | Source |
 | --- | --- | --- |
 | Pace | Weekly % used ÷ fraction of the window elapsed: the % you reach at reset if the week continues like it started. When that crosses 100% before reset, it says when. Reads "too early" for the first 24h (too noisy), "n/a" without a window start, "limit reached" at 100%, and is hidden on a held bar. | usage payload: `seven_day` + `seven_day_breakdown.window_started_at` |
-| Streak | Consecutive local days with at least one Claude reply (subagent replies included). Today counts once used; until then yesterday's run stays alive. Shows `N+d` when the run reaches the oldest transcript Claude Code has kept. | transcripts |
-| Top tool | Most-called tool over the last 7 local dates including today, every tool counted, subagents' calls included (MCP names shortened). Ties go alphabetically. | transcripts |
-| Peak hour | Local hour with the most Claude replies over the last 14 local dates including today, subagent replies included; needs 20+ replies. Ties go to the earlier hour. | transcripts |
+| Streak | Consecutive local days with at least one Claude reply (subagent replies included) or Gemini turn. Today counts once used; until then yesterday's run stays alive. Shows `N+d` when the run reaches the oldest transcript Claude Code has kept, or stops on a day older than Gemini's 14-day scan. | transcripts |
+| Top tool | Most-called tool over the last 7 local dates including today, every tool counted, subagents' calls included (MCP names shortened). Gemini calls are grouped under the Claude tool doing the same job (`run_command` → Bash, `read_file`/`view_file` → Read, `edit_file` → Edit, `write_file` → Write, `search_web` → WebSearch, `webview_browser` → WebFetch; table in `GEMINI_TOOL_ALIASES`), other Gemini names count under their own name. Ties go alphabetically. | transcripts |
+| Peak hour | Local hour with the most Claude replies plus Gemini turns over the last 14 local dates including today, subagent replies included; needs 20+ in total. Ties go to the earlier hour. | transcripts |
+
+Gemini joins streak, top tool and peak hour only while its `gemini.activity`
+block in `stats.json` is under 30 minutes old; otherwise the stats are
+Claude-only. `stats.json` `providers` records which, and the tooltips follow.
 
 "Transcripts" means `~/.claude/projects/**/*.jsonl`: **this Mac's Claude Code
 only**, not claude.ai chats, other machines or cloud sessions. `poller/stats.mjs`
@@ -57,7 +79,7 @@ times and credit amounts.
 
 ### Gemini rows (local Antigravity tokens)
 
-Two rows under the stats strip, `Gemini 5h` and `Gemini 7d`: exact rolling
+Two rows directly under the Claude bars, `Gemini 5h` and `Gemini 7d`: exact rolling
 sums of the token counts each `PLANNER_RESPONSE` line records in
 `~/.gemini/antigravity/brain/*/.system_generated/logs/transcript.jsonl`.
 **This Mac's Antigravity calls only**, not a Google account quota; no network,
@@ -73,7 +95,7 @@ no Google credentials.
 Both rows are full bars with the Claude rows' geometry (5px `.cw-track` /
 `.cw-fill`), filled cool blue (`--gemini`: `#4B8BF5` light, `#5B9BF8` dark)
 below 70% and the shared amber/red at 70%+ / 90%+. Each is chipped **EST** and
-reads `50% · 5.0M`. The tooltip carries the full counts, turns, when the oldest
+ends in `5.0M  50%`. The tooltip carries the full counts, turns, when the oldest
 turn rolls off, and which cap the % is against.
 
 Out of the box the % is against **default reference caps**: 10,000,000
@@ -90,25 +112,30 @@ A user cap overrides the default for its window (`source: "calibrated_est"`)
 and is measured in `token_basis` (any of the five token fields above); a window
 you leave unset keeps its default, always measured in `non_cache_tokens`. A
 malformed `gemini` block applies **no** cap at all: the rows show
-`142k tok · 18t` over an empty track and the error is in the tooltip, so a typo
+`142k  —` over an empty track and the error is in the tooltip, so a typo
 never draws a bar against a cap you did not mean.
 
 `poller/gemini-stats.mjs` runs from `poll.mjs` at most every 2 minutes, in its
-own try/catch, and merges a `gemini` block into `cache/stats.json`. Files with
-an mtime older than 7 days are never opened; the rest are cached by mtime and
+own try/catch, and merges a `gemini` block into `cache/stats.json`, including
+an `activity` sub-block (active dates over 14 local dates, raw tool-call counts
+over 7, turns per local hour over 14) for the combined stats. Files with an
+mtime older than 14 days are never opened; the rest are cached by mtime and
 size in `cache/gemini-index.json`, so a normal run reads only the live session.
 Symlinked session dirs or transcripts are skipped. The section is hidden when
 the brain dir does not exist, and dims when the scan is over 10 minutes old.
 `CLAUDE_USAGE_GEMINI_BRAIN` overrides the dir (tests only). Checked by
 `node tools/check-gemini-stats.mjs`.
 
-**Height.** The section adds exactly **72px** to the card in every state
-(8 margin + 1 rule + 6 pad + 24 row + 9 gap + 24 row, each row 15 text + 4 gap
-+ 5 track; fixed CSS heights, and the track is drawn even with no estimate),
-and 0px when hidden (no brain dir, or before the first scan). The pre-Gemini
-card ended at 301.5px, so it now ends at 373.5px, and anything stacked under
-it, e.g. `infra/server-monitor/widget/server-monitor.jsx`, moves from
-`top: 306.5px` to `top: 378.5px`.
+**Height.** The section adds exactly **66px** to the card in every state
+(9 `.cw-metrics` gap + 24 row + 9 gap + 24 row, each row 15 text + 4 gap + 5
+track; fixed CSS heights, and the track is drawn even with no estimate), and
+0px when hidden (no brain dir, or before the first scan). It was 72px while it
+sat under the stats strip behind its own rule (8 margin + 1 rule + 6 pad); the
+2026-12-01 layout moved it into the bar stack. The pre-Gemini card ended at
+301.5px, so it now ends at **367.5px** (was 373.5px), and anything stacked
+under it, e.g. `infra/server-monitor/widget/server-monitor.jsx`, moves from
+`top: 378.5px` to `top: 372.5px`. The token counts sit inside the existing
+12.5px line box, so they add no height.
 
 ## Why Übersicht and not a native widget
 
