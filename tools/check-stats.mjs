@@ -9,7 +9,7 @@
 
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, symlinkSync, chmodSync, utimesSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, symlinkSync, chmodSync, utimesSync, appendFileSync, statSync, renameSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 
@@ -37,7 +37,8 @@ const {
   CLAUDE_WINDOW_7D_MS,
   PACE_MIN_ELAPSED_MS,
 } = await import("../poller/stats-lib.mjs");
-const { mergeUsage } = await import("../poller/stats.mjs");
+const { mergeUsage, parseTranscript, mergeTranscriptParts, TRANSCRIPT_CODEC } = await import("../poller/stats.mjs");
+const { effective } = await import("../poller/jsonl-tail.mjs");
 
 let failed = 0;
 function check(name, ok, detail = "") {
@@ -350,6 +351,86 @@ check(
   JSON.stringify({ code: sc.code, err: sc.stats.last_error })
 );
 rmSync(dir, { recursive: true, force: true });
+
+// --- incremental tailing (Claude transcripts) --------------------------------
+// A live transcript is read from the last newline onward, never re-read whole;
+// the result must equal a full parse, with the same dedupe and bad-line count.
+console.log("tail");
+const lineA = [reply("r1", [["k1", "Bash"]], undefined, u(10, 5)), "{oops"];
+const lineB = [reply("r1", [], undefined, u(10, 9)), reply("r2", [["k2", "Edit"]], undefined, u(1, 1))];
+// Sorted-key JSON, so the comparison is about content, not insertion order.
+const canon = (x) => JSON.stringify(x, (_, v) => (v && typeof v === "object" && !Array.isArray(v) ? Object.fromEntries(Object.entries(v).sort()) : v));
+check(
+  "mergeTranscriptParts(parse(a), parse(b)) equals parse(a + b): later ts wins, usage max, bad lines add",
+  canon(mergeTranscriptParts(parseTranscript(`${lineA.join("\n")}\n`), parseTranscript(lineB.join("\n")))) === canon(parseTranscript([...lineA, ...lineB].join("\n")))
+);
+
+const tdir = mkdtempSync(join(tmpdir(), "tail-check-"));
+const tproj = join(tdir, "projects", "p");
+mkdirSync(tproj, { recursive: true });
+const tcache = join(tdir, "cache");
+const tfile = join(tproj, "live.jsonl");
+const tindex = join(tcache, "stats-index.json");
+const scanT = () => {
+  const r = spawnSync(process.execPath, [join(ROOT, "poller", "stats.mjs")], {
+    encoding: "utf8",
+    env: { ...process.env, CLAUDE_PROJECTS_DIR: join(tdir, "projects"), CLAUDE_USAGE_CACHE: join(tcache, "usage.json") },
+  });
+  return { code: r.status, s: JSON.parse(readFileSync(join(tcache, "stats.json"), "utf8")) };
+};
+const tEntry = () => JSON.parse(readFileSync(tindex, "utf8")).files[tfile];
+const tSameAsFull = () => canon(effective(tEntry(), TRANSCRIPT_CODEC)) === canon(parseTranscript(readFileSync(tfile, "utf8")));
+
+writeFileSync(tfile, `${reply("r1", [["k1", "Bash"]], undefined, u(10, 5))}\n`);
+let ts = scanT();
+check("tail: first scan parses the file whole", ts.s.scanned.reparsed === 1 && ts.s.scanned.tailed === 0 && ts.s.claude_tokens.w5h.non_cache_tokens === 15, JSON.stringify(ts.s.scanned));
+appendFileSync(tfile, `${reply("r1", [], undefined, u(10, 9))}\n${reply("r2", [["k2", "Edit"]], undefined, u(100, 50))}\n`);
+ts = scanT();
+check(
+  "tail: appended lines are tailed; a reply continued across the seam counts once at its max",
+  ts.s.scanned.tailed === 1 && ts.s.scanned.reparsed === 0 && ts.s.scanned.replies === 2 && ts.s.scanned.tool_calls === 2 && ts.s.claude_tokens.w5h.non_cache_tokens === 19 + 150,
+  JSON.stringify({ s: ts.s.scanned, t: ts.s.claude_tokens.w5h })
+);
+const r3 = reply("r3", [["k3", "Read"]], undefined, u(1000, 1));
+appendFileSync(tfile, r3.slice(0, 50));
+ts = scanT();
+check("tail: a half-written line is counted bad, not summed", ts.s.scanned.tailed === 1 && ts.s.scanned.bad_lines === 1 && ts.s.scanned.replies === 2, JSON.stringify(ts.s.scanned));
+check("tail: entry with a pending fragment equals a full parse", tSameAsFull());
+appendFileSync(tfile, `${r3.slice(50)}\n`);
+ts = scanT();
+check(
+  "tail: once completed it is parsed from its start, counted once, bad line gone",
+  ts.s.scanned.tailed === 1 && ts.s.scanned.bad_lines === 0 && ts.s.scanned.replies === 3 && ts.s.claude_tokens.w5h.non_cache_tokens === 169 + 1001,
+  JSON.stringify(ts.s.scanned)
+);
+check("tail: entry equals a full parse; offset at end of file", tSameAsFull() && tEntry().offset === statSync(tfile).size && tEntry().tail === null);
+const longAgo = new Date(Date.now() - 24 * H);
+utimesSync(tindex, longAgo, longAgo);
+const statsBefore = ts.s.computed_at;
+ts = scanT();
+check(
+  "tail: nothing changed -> nothing read, index not rewritten, stats.json still refreshed",
+  ts.s.scanned.tailed === 0 && ts.s.scanned.reparsed === 0 && statSync(tindex).mtimeMs === longAgo.getTime() && ts.s.computed_at !== statsBefore,
+  JSON.stringify(ts.s.scanned)
+);
+const tBefore = statSync(tfile);
+writeFileSync(tfile, `${["x1", "x2", "x3", "x4", "x5"].map((id) => reply(id, [], undefined, u(2, 2))).join("\n")}\n`); // same inode, larger
+ts = scanT();
+check(
+  "tail: rewritten in place under the same inode -> full parse, old replies gone",
+  statSync(tfile).ino === tBefore.ino && statSync(tfile).size > tBefore.size && ts.s.scanned.reparsed === 1 && ts.s.scanned.replies === 5 && ts.s.claude_tokens.w5h.non_cache_tokens === 20,
+  JSON.stringify(ts.s.scanned)
+);
+writeFileSync(tfile, `${reply("y1", [], undefined, u(3, 3))}\n`);
+ts = scanT();
+check("tail: truncated -> full parse", ts.s.scanned.reparsed === 1 && ts.s.scanned.replies === 1 && ts.s.claude_tokens.w5h.non_cache_tokens === 6, JSON.stringify(ts.s.scanned));
+const inoOld = statSync(tfile).ino;
+writeFileSync(`${tfile}.new`, `${[reply("z1", [], undefined, u(4, 4)), reply("z2", [], undefined, u(4, 4))].join("\n")}\n`);
+renameSync(`${tfile}.new`, tfile);
+ts = scanT();
+check("tail: rotated (new inode, grew) -> full parse", statSync(tfile).ino !== inoOld && ts.s.scanned.reparsed === 1 && ts.s.scanned.tailed === 0 && ts.s.claude_tokens.w5h.non_cache_tokens === 16, JSON.stringify(ts.s.scanned));
+check("tail: every scan exited 0", ts.code === 0);
+rmSync(tdir, { recursive: true, force: true });
 
 // --- tool bubble wiring ------------------------------------------------------
 // Every icon the widget can ask for must exist in the generated TOOLS block,

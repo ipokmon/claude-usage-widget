@@ -12,7 +12,11 @@
 //
 // COST: the transcripts run to hundreds of MB, so each file is parsed once and
 // its replies and tool calls kept in cache/stats-index.json keyed by path,
-// mtime and size. A normal run re-reads only the session file being written.
+// inode, mtime and size. An unchanged file is not read; the session file being
+// written is TAILED, reading only the bytes appended since the last scan
+// (poller/jsonl-tail.mjs), so a live multi-MB transcript costs kilobytes per
+// scan rather than a full re-read and re-parse. A run where nothing changed
+// does not rewrite the index.
 //
 // Run directly (`node poller/stats.mjs`) or let poll.mjs call runStatsIfDue().
 
@@ -21,6 +25,7 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { CACHE_PATH } from "./lib.mjs";
+import { updateEntry, effective } from "./jsonl-tail.mjs";
 import {
   topTool,
   peakHour,
@@ -37,8 +42,9 @@ import {
 export const PROJECTS_DIR = process.env.CLAUDE_PROJECTS_DIR || join(homedir(), ".claude", "projects");
 export const STATS_PATH = join(dirname(CACHE_PATH), "stats.json");
 const INDEX_PATH = join(dirname(CACHE_PATH), "stats-index.json");
-// v2 adds per-reply token usage; a v1 index is discarded and rebuilt once.
-const INDEX_VERSION = 2;
+// v3 stores { ino, offset, seam, done, tail } per file for incremental
+// tailing; a v2 index is discarded and rebuilt once.
+const INDEX_VERSION = 3;
 
 /**
  * Gemini's activity block (written by gemini-stats.mjs on its own 2-minute
@@ -72,7 +78,7 @@ export function listTranscripts(root) {
           if (e.code === "ENOENT") continue; // deleted mid-scan by Claude Code's cleanup
           throw e;
         }
-        out.push({ path: p, mtimeMs: st.mtimeMs, size: st.size });
+        out.push({ path: p, ino: st.ino, mtimeMs: st.mtimeMs, size: st.size });
       }
     }
   };
@@ -133,18 +139,42 @@ export function mergeUsage(prev, block) {
   return [Math.max(prev[0], inp), Math.max(prev[1], out)];
 }
 
+/**
+ * Two parses of consecutive pieces of one file -> the parse of both, equal to
+ * a full parse: later lines win for a reply's timestamp and a tool call (as in
+ * parseTranscript's own loop), usage takes the per-field max (order-free), bad
+ * lines add. poller/jsonl-tail.mjs relies on that equality.
+ */
+export function mergeTranscriptParts(a, b) {
+  const usage = { ...a.usage };
+  for (const [id, u] of Object.entries(b.usage ?? {})) {
+    const m = mergeUsage(usage[id], { input_tokens: u[0], output_tokens: u[1] });
+    if (m) usage[id] = m;
+  }
+  return {
+    replies: { ...a.replies, ...b.replies },
+    tools: { ...a.tools, ...b.tools },
+    usage,
+    badLines: a.badLines + b.badLines,
+  };
+}
+
+export const TRANSCRIPT_CODEC = Object.freeze({ parse: parseTranscript, merge: mergeTranscriptParts });
+
+/** `fresh` is false when there was no usable index, so the next write is due regardless. */
 function readIndex() {
   try {
     const idx = JSON.parse(readFileSync(INDEX_PATH, "utf8"));
-    return idx?.version === INDEX_VERSION ? idx : { version: INDEX_VERSION, files: {} };
+    if (idx?.version === INDEX_VERSION && idx.files && typeof idx.files === "object") return { files: idx.files, fresh: true };
   } catch {
-    return { version: INDEX_VERSION, files: {} }; // first run, or deleted: rebuild
+    // first run, deleted or corrupt: rebuild
   }
+  return { files: {}, fresh: false };
 }
 
 function writeJsonAtomic(path, obj) {
   mkdirSync(dirname(path), { recursive: true });
-  const tmp = `${path}.tmp`;
+  const tmp = `${path}.${process.pid}.tmp`; // a manual run may overlap a launchd tick
   writeFileSync(tmp, `${JSON.stringify(obj)}\n`, "utf8");
   renameSync(tmp, path);
 }
@@ -177,18 +207,16 @@ export function computeStats(now = Date.now(), gemini = null) {
   const files = {};
   const unreadable = [];
   let reparsed = 0;
+  let tailed = 0;
   let missingFiles = 0;
 
   for (const f of listed) {
     const old = prev.files[f.path];
-    if (old && old.mtimeMs === f.mtimeMs && old.size === f.size) {
-      files[f.path] = old;
-      continue;
-    }
     try {
-      const parsed = parseTranscript(readFileSync(f.path, "utf8"));
-      files[f.path] = { mtimeMs: f.mtimeMs, size: f.size, ...parsed };
-      reparsed += 1;
+      const { entry, mode } = updateEntry(f.path, f, old, TRANSCRIPT_CODEC);
+      files[f.path] = entry;
+      if (mode === "full") reparsed += 1;
+      else if (mode === "append") tailed += 1;
     } catch (e) {
       unreadable.push(`${f.path}: ${e.message}`);
       // Last good parse beats nothing; with no previous parse the counts are
@@ -197,13 +225,20 @@ export function computeStats(now = Date.now(), gemini = null) {
       else missingFiles += 1;
     }
   }
-  writeJsonAtomic(INDEX_PATH, { version: INDEX_VERSION, files });
+  // Nothing read and nothing pruned (Claude Code deleted no transcript): the
+  // index on disk is already exactly `files`, so skip rewriting a file that
+  // runs to megabytes.
+  const pruned = Object.keys(prev.files).length !== Object.keys(files).length;
+  if (reparsed > 0 || tailed > 0 || pruned || !prev.fresh) {
+    writeJsonAtomic(INDEX_PATH, { version: INDEX_VERSION, files });
+  }
 
   const replies = new Map();
   const tools = new Map();
   const usage = new Map();
   let badLines = 0;
-  for (const entry of Object.values(files)) {
+  for (const stored of Object.values(files)) {
+    const entry = effective(stored, TRANSCRIPT_CODEC);
     for (const [id, ts] of Object.entries(entry.replies)) replies.set(id, ts);
     for (const [id, [ts, name]] of Object.entries(entry.tools)) tools.set(id, { ts, name });
     for (const [id, [inp, out]] of Object.entries(entry.usage ?? {})) {
@@ -212,7 +247,9 @@ export function computeStats(now = Date.now(), gemini = null) {
     badLines += entry.badLines;
   }
 
-  const oldest = listed.length ? Math.min(...listed.map((f) => f.mtimeMs)) : undefined;
+  // A loop, not Math.min(...spread): the spread passes one argument per file.
+  let oldest;
+  for (const f of listed) if (oldest === undefined || f.mtimeMs < oldest) oldest = f.mtimeMs;
   const complete = firstCompleteDay(oldest);
   const replyTimes = [...replies.values()];
   const tokens = (windowMs) => {
@@ -242,6 +279,7 @@ export function computeStats(now = Date.now(), gemini = null) {
     scanned: {
       files: listed.length,
       reparsed,
+      tailed,
       replies: replies.size,
       tool_calls: tools.size,
       bad_lines: badLines,

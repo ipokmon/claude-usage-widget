@@ -196,10 +196,19 @@ function fmtWhen(iso) {
  * Pace line under the weekly bar. Computed by the poller (poller/stats-lib.mjs
  * paceFor); this only words it. A held bar gets no pace - its projection was
  * made from a reading that is no longer live.
+ *
+ * `est` words it for the Gemini 7d row, whose % is against an estimated cap
+ * rather than a real limit, so it must not claim a limit was reached.
  */
-function PaceLine({ pace, held }) {
+function PaceLine({ pace, held, est }) {
   if (!pace || held) return null;
-  if (pace.status === "at_limit") return <div className="cw-pace" data-level="over">Weekly limit reached</div>;
+  if (pace.status === "at_limit") {
+    return (
+      <div className="cw-pace" data-level="over">
+        {est ? "At or over the est. cap" : "Weekly limit reached"}
+      </div>
+    );
+  }
   if (pace.status === "too_early") {
     return <div className="cw-pace">Pace shows after the first day of the week</div>;
   }
@@ -316,15 +325,20 @@ function fmtTokens(n) {
 }
 
 const GEMINI_ROWS = [
-  { key: "w5h", est: "est_5h", label: "Gemini 5h", span: "5 hours" },
-  { key: "w7d", est: "est_7d", label: "Gemini 7d", span: "7 days" },
+  { key: "w5h", est: "est_5h", pace: null, label: "Gemini 5h", span: "5 hours", short: "5h" },
+  { key: "w7d", est: "est_7d", pace: "pace_7d", label: "Gemini 7d", span: "7 days", short: "7d" },
 ];
 
 function geminiTitle(w, row, est, gemini) {
   const n = (x) => (typeof x === "number" ? x.toLocaleString("en-US") : "—");
+  const anchored = w.mode === "anchored";
+  const span = anchored
+    ? `current ${row.short} window (since ${fmtWhen(w.window_start)}, resets ${fmtWhen(w.resets_at)})`
+    : `last ${row.span}`;
   const lines = [
-    `Gemini, last ${row.span}: ${n(w.non_cache_tokens)} non-cache tokens (input ${n(w.input_tokens)} + output ${n(w.output_tokens)}), plus ${n(w.cache_read_tokens)} cache reads; ${n(w.turns)} model turns.`,
+    `Gemini, ${span}: ${n(w.non_cache_tokens)} non-cache tokens (input ${n(w.input_tokens)} + output ${n(w.output_tokens)}), plus ${n(w.cache_read_tokens)} cache reads; ${n(w.turns)} model turns.`,
   ];
+  if (anchored) lines.push("Window from the reset time set in config.json, stepped forward every period; not read from Google.");
   if (w.rolloff_at) lines.push(`Oldest turn rolls off ${fmtWhen(w.rolloff_at)}.`);
   if (est?.status === "ok") {
     const capKind =
@@ -346,6 +360,12 @@ function GeminiRow({ row, gemini }) {
   const est = gemini[row.est];
   const hasEst = est?.status === "ok";
   const tok = fmtTokens(hasEst ? est.used : w?.non_cache_tokens);
+  // Only a window anchored to a reset schedule (config gemini.reset_*_at) has
+  // a reset; a rolling one never resets, so it shows none rather than a guess.
+  const reset = w?.mode === "anchored" ? fmtReset(w.resets_at) : null;
+  // Null for rolling windows and for 5h, so the line (and its 17px) exists
+  // only on an anchored 7d row.
+  const pace = row.pace ? gemini[row.pace] : null;
   // The track is always drawn so the row height never depends on the cap
   // state; only the fill needs an estimate. No estimate (config error) leaves
   // an empty track and a dash for the %, never a 0% that would read as
@@ -356,6 +376,7 @@ function GeminiRow({ row, gemini }) {
         <span className="cw-gem-label">{row.label}</span>
         <span className="cw-gem-chip">est</span>
         {w?.partial && <span className="cw-gem-chip">partial</span>}
+        {reset && <span className="cw-metric-reset">{reset}</span>}
         <ValueGroup tok={tok} pct={hasEst ? est.pct : null} />
       </div>
       <div className="cw-track">
@@ -368,6 +389,7 @@ function GeminiRow({ row, gemini }) {
           />
         )}
       </div>
+      <PaceLine pace={pace} est />
     </div>
   );
 }
@@ -1053,8 +1075,10 @@ const CSS = `
    They sit in the .cw-metrics stack under the Claude bars, no rule between.
    Every height here is fixed and the track is always drawn, so the section
    is exactly 66px in every state (9 .cw-metrics gap + 24 row + 9 gap + 24 row;
-   row = 15 top + 4 gap + 5 track), 0px when hidden. The server-monitor widget
-   below is positioned against that number. Change one, update README. */
+   row = 15 top + 4 gap + 5 track), 0px when hidden. With gemini.reset_7d_at
+   set, the 7d row adds a pace line of exactly 17px (4 margin + 13 line), so
+   the anchored section is 83px. The server-monitor widget below is positioned
+   against that number. Change one, update README. */
 .cw-root[data-theme="light"] { --gemini: #4B8BF5; }
 .cw-root[data-theme="dark"]  { --gemini: #5B9BF8; }
 .cw-gem {
@@ -1075,6 +1099,12 @@ const CSS = `
   border: 1px solid var(--gemini);
   border-radius: 3px; padding: 0 3px;
   opacity: 0.8;
+}
+/* The Gemini 7d pace line reuses Claude's .cw-pace, pinned to one 13px line so its height is a known 17px
+   (with .cw-pace's 4px margin-top) rather than the font's "normal". */
+.cw-gem .cw-pace {
+  height: 13px; line-height: 13px;
+  overflow: hidden; white-space: nowrap;
 }
 /* Specificity 0,3,0 beats the shared 0,2,0 warn/crit rules only at "ok". */
 .cw-fill[data-provider="gemini"][data-level="ok"] { background: var(--gemini); }
