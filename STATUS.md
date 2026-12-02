@@ -7,7 +7,8 @@
 - Live scrape, adaptive polling, two bars: 5-hour and weekly (all models). Verified via live poll + Übersicht mirror 2026-10-19.
 - Derived stats (2026-10-19): weekly pace line, streak, top tool (7d), peak hour (14d). Stats match an independent recount by qa-redteam. Rendered in Übersicht mirror.
 - Battery mode (2026-10-20): on battery all animations pause and the card drops its blur. Widget renderer 9.7% CPU -> 0.0-0.1%, measured with `top`; verified in the Übersicht mirror.
-- All six checkers pass (stats, poll cadence, seasons, sprites, cat rules, power).
+- All seven checkers pass (stats, poll cadence, seasons, sprites, cat rules, power, gemini).
+- Gemini token rows (2026-12-01, branch `worktree-gemini-tokens`, not yet merged): exact 5h/7d token sums from local Antigravity transcripts, EST % only against user-set caps. Verified by `check-gemini-stats.mjs` on fixtures; NOT yet run against real transcripts or seen in the Übersicht mirror (session had no approval for either).
 
 ## In progress
 - none
@@ -24,11 +25,12 @@
 - none
 
 ## Next 3 actions
-1. Revisit Gemini 5-hour and weekly usage bars once Google exposes a documented quota endpoint or non-interactive `agy` CLI command (no Google account cookie / undocumented RPC probing).
+1. Gemini token rows: run `node poller/gemini-stats.mjs` on real transcripts, view in the mirror, QA, merge; then shift `infra/server-monitor` widget from `top: 306.5px` to `354.5px`.
 2. Confirm animations resume within 30s of plugging in (AC path not exercised live; machine was on battery).
 3. Glance at the tool bubble on the real desktop in daytime (verified only in mirror clones; hidden at night).
 
 ## Session log (newest first, 1-2 lines each)
+- 2026-12-01: Gemini token rows from local Antigravity transcripts (no network, no Google creds): `poller/gemini-stats{,-lib}.mjs`, stats.json `gemini`, widget rows, `tools/check-gemini-stats.mjs` (58 checks). Built on branch; QA and live view pending.
 - 2026-12-01: Gemini 5h/weekly usage (PR #9, manual-entry + unsourced state) built, merged, and rolled back at CEO request because no documented credential-free endpoint exists yet; revisit once an official endpoint/CLI is available. `CLAUDE.md` updated to allow autonomous PR merge after gate and QA.
 - 2026-11-12: activity map built (PR #8), merged, then rolled back the same day at CEO request (keep it as the lot-map app mod only). Hook removed from ~/.claude/settings.json; code reverted, QA_LOG entry kept.
 - 2026-10-20: battery mode after a laptop battery audit found the widget the largest steady drain. SPEC.md created. tools/check-power.mjs added.

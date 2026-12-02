@@ -55,6 +55,48 @@ them would make "top tool" undercount exactly the heavy agentic sessions.
 The payload contains **no token counts** of any kind, only percentages, reset
 times and credit amounts.
 
+### Gemini rows (local Antigravity tokens)
+
+Two rows under the stats strip, `Gemini 5h` and `Gemini 7d`: exact rolling
+sums of the token counts each `PLANNER_RESPONSE` line records in
+`~/.gemini/antigravity/brain/*/.system_generated/logs/transcript.jsonl`.
+**This Mac's Antigravity calls only**, not a Google account quota; no network,
+no Google credentials.
+
+| Field | Definition |
+| --- | --- |
+| shown tokens | `non_cache_tokens` = input + output (cache reads excluded) |
+| `total_tokens` | input + cache_read + output (tooltip and `stats.json`) |
+| turns (`t`) | PLANNER_RESPONSE lines in the window |
+| window | `(now − 5h, now]` and `(now − 7d, now]`; the tooltip says when the oldest turn rolls off |
+
+Uncalibrated (default) the rows read `142k tok · 18t`, with no bar. To get an
+estimated %, add your own caps to `config/config.json`:
+
+```json
+"gemini": { "cap_5h_tokens": 2000000, "cap_7d_tokens": 20000000, "token_basis": "non_cache_tokens" }
+```
+
+Each row with a cap then draws a blue bar chipped **EST** with `XX% (142k)`.
+The caps are yours, not Google's; a malformed cap is reported in the tooltip
+and the row falls back to counts. `token_basis` may be any of the five token
+fields above.
+
+`poller/gemini-stats.mjs` runs from `poll.mjs` at most every 2 minutes, in its
+own try/catch, and merges a `gemini` block into `cache/stats.json`. Files with
+an mtime older than 7 days are never opened; the rest are cached by mtime and
+size in `cache/gemini-index.json`, so a normal run reads only the live session.
+Symlinked session dirs or transcripts are skipped. The section is hidden when
+the brain dir does not exist, and dims when the scan is over 10 minutes old.
+`CLAUDE_USAGE_GEMINI_BRAIN` overrides the dir (tests only). Checked by
+`node tools/check-gemini-stats.mjs`.
+
+**Height.** The section adds exactly **48px** to the card uncalibrated, 58px
+with both caps, 53px with one (fixed CSS heights), and 0px when the section is
+hidden (no brain dir, or before the first scan). Anything stacked under the
+widget, e.g. `infra/server-monitor/widget/server-monitor.jsx` at `top: 306.5px`,
+moves down by that much: `354.5px` uncalibrated.
+
 ## Why Übersicht and not a native widget
 
 macOS WidgetKit widgets are periodic snapshots — the system budgets their
@@ -581,6 +623,9 @@ tools/check-cat-rules.mjs  asserts the cat's movement rules against the CSS
 tools/check-sprite-coverage.mjs  asserts exactly one sprite is visible at all times
 tools/check-seasons.mjs    asserts each month's decoration is wired up in all four places
 tools/check-poll-cadence.mjs  asserts the poller's backoff, stale and held rules
+tools/check-gemini-stats.mjs  asserts Gemini windows, incremental scan, calibration, widget rows
+poller/gemini-stats.mjs    Antigravity transcript scanner -> stats.json `gemini`
+poller/gemini-stats-lib.mjs  pure window / calibration functions
 tools/install-launchd.sh   generates + loads the poll job for THIS checkout
 sprite/*.png               rabbit source sheets, one per state (2x2 poses each)
 sprite/cat/sheet.png       cat source sheet (one 4x3 grid, all three states)

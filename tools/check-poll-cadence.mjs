@@ -106,6 +106,8 @@ function poll({ pct = 10, mode = "ok", args = [] } = {}) {
         CLAUDE_USAGE_LOG: LOG,
         CLAUDE_USAGE_CONFIG: CONFIG,
         CLAUDE_PROJECTS_DIR: PROJECTS,
+        // Absent dir: poll.mjs scans Gemini transcripts too; never the real ones.
+        CLAUDE_USAGE_GEMINI_BRAIN: join(dir, "no-gemini-brain"),
         STUB_MODE: mode,
         SESSION_PCT: String(pct),
         STUB_HIT_FILE: HIT,

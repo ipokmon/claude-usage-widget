@@ -60,3 +60,12 @@ Round 1: PASS WITH ISSUES. AM1-AM5, AM7, AM8, AM11 verified; privacy probes (sec
 - LOW rotation race (two hooks rename over events.1.jsonl, losing old history) -> **accepted**, history is non-critical; live appends stay safe.
 Not tested by QA: live Übersicht render, a real hook run, AC CPU at 5 s, Windows paths.
 Rolled back 2026-11-12 (CEO): PR #8 reverted on main, hook removed; the verdict above stands for the reverted code.
+
+## 2026-12-01 | Gemini token rows from local Antigravity transcripts (build model: Opus 5.5; QA: Sonnet agent running qa-redteam.md, R1 as briefed, qa_tier.py not run) | PASS WITH ISSUES
+
+Round 1 on 86ec76b: PASS WITH ISSUES. Window bounds, 7d mtime skip, stats.json write ordering, failure isolation from Claude polling, null-vs-zero, no fragments/CSS safety, 48/53/58px height arithmetic all verified by reading.
+- MED unusable-count entries dropped without flagging the totals partial -> **fixed**: `partial` when `incomplete > 0` + test.
+- LOW README "exactly 48px" omits the hidden 0px case -> **fixed** (documented).
+- LOW shared `stats.json.tmp` between a manual run and a launchd tick -> **fixed** (pid-suffixed tmp).
+- LOW failed scan keeps old totals with old computed_at -> **accepted**, widget dims after 10 min.
+Not tested by QA: real Antigravity transcripts (incl. possible duplicate PLANNER_RESPONSE lines across resumed sessions), rendered pixel heights in Übersicht.
