@@ -31,6 +31,7 @@
 3. Glance at the tool bubble on the real desktop in daytime (verified only in mirror clones; hidden at night).
 
 ## Session log (newest first, 1-2 lines each)
+- 2026-12-02: Added per-turn Gemini model tracking (`carbon`/`hydrogen`/`neon`, index v4) and optional `gemini.model_weights` (`1.0` Carbon / `0.4` Hydrogen, calibrated `93.8M` 5h / `399.4M` 7d) so quota estimates stay accurate across model switches.
 - 2026-12-02: Session-triggered Gemini 5h window (`advanceSessionWindow` / `sessionAnchoredTotals`) so idle gaps no longer drift `reset_5h_at` and roll over early; calibrated `config.json` Gemini caps (`108.73M` 5h, `518.84M` 7d) from observed 429 + 65%-left UI reading.
 - 2026-12-01: Gemini reset anchors (`advanceWindow`, `anchoredTotals`, `readResetAnchors`), `pace_7d` + widget reset/pace, incremental JSONL tailing for both scanners (`poller/jsonl-tail.mjs`, index v3), no-op index writes skipped, per-window Gemini `partial`. All 7 checkers green on fixtures.
 - 2026-12-01: design & stats alignment (SPEC D1-D8): AI Usage title, unified bar stack + % column, Claude Code tokens, combined Claude + Gemini stats. Built and QA-reviewed by reading only; checkers could not be executed in-session.

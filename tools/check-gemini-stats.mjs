@@ -37,6 +37,7 @@ const scan = await import("../poller/gemini-stats.mjs");
 const { runStatsIfDue } = await import("../poller/stats.mjs");
 const {
   parseGeminiTranscript,
+  normalizeGeminiModel,
   windowTotals,
   readCalibration,
   estimateFor,
@@ -274,6 +275,19 @@ try {
     "mergeGeminiParts(parse(a), parse(b)) equals parse(a + b)",
     JSON.stringify(mergeGeminiParts(parseGeminiTranscript(pa.join("\n") + "\n"), parseGeminiTranscript(pb.join("\n")))) === JSON.stringify(parseGeminiTranscript([...pa, ...pb].join("\n"))),
   );
+  const modelMsg = (toModel, ms) => JSON.stringify({
+    step_index: 0,
+    type: "USER_INPUT",
+    created_at: iso(ms),
+    content: `<USER_SETTINGS_CHANGE>\nThe user changed setting \`Model Selection\` from None to ${toModel}.\n</USER_SETTINGS_CHANGE>`,
+  });
+  const ma = [modelMsg("Gemini 4 Carbon (Medium)", NOW - H), planner(NOW - H, 100, 0, 0, 1)];
+  const mb = [planner(NOW - 30 * 60 * 1000, 200, 0, 0, 2), modelMsg("Gemini 4 Hydrogen (Medium)", NOW - 10 * 60 * 1000), planner(NOW - 10 * 60 * 1000, 300, 0, 0, 3)];
+  check(
+    "mergeGeminiParts carries lastModel across the seam into b's pre-switch turns",
+    JSON.stringify(mergeGeminiParts(parseGeminiTranscript(ma.join("\n") + "\n"), parseGeminiTranscript(mb.join("\n")))) === JSON.stringify(parseGeminiTranscript([...ma, ...mb].join("\n"))),
+  );
+  check("normalizeGeminiModel maps Carbon/Hydrogen/Neon/unknown", normalizeGeminiModel("Gemini 4 Carbon (Medium)") === "carbon" && normalizeGeminiModel("Gemini 4 Hydrogen (Medium)") === "hydrogen" && normalizeGeminiModel("Gemini 4 Neon (Medium)") === "neon" && normalizeGeminiModel("") === "unknown");
 
   // --- calibration -----------------------------------------------------------
   console.log("calibration");
@@ -283,6 +297,15 @@ try {
   check("unknown basis is an error, not a default", readCalibration({ gemini: { cap_5h_tokens: 1, token_basis: "tokens" } }).error !== null);
   check("non-positive cap is an error", readCalibration({ gemini: { cap_5h_tokens: 0 } }).error !== null);
   check("string cap is an error", readCalibration({ gemini: { cap_7d_tokens: "1e6" } }).error !== null);
+  check("model_weights non-object or non-positive is an error", readCalibration({ gemini: { model_weights: [] } }).error !== null && readCalibration({ gemini: { model_weights: { hydrogen: 0 } } }).error !== null && readCalibration({ gemini: { model_weights: { carbon: -1 } } }).error !== null);
+  const mwCal = readCalibration({ gemini: { cap_5h_tokens: 1000, token_basis: "total_tokens", model_weights: { carbon: 1, hydrogen: 0.4, unknown: 1 } } });
+  check("valid model_weights accepted", mwCal.error === null && mwCal.calibration?.model_weights?.hydrogen === 0.4, JSON.stringify(mwCal));
+  const mwParsed = parseGeminiTranscript([...ma, ...mb].join("\n"));
+  const mwWin = windowTotals(mwParsed.entries, NOW, WINDOW_5H_MS, [], { model_weights: mwCal.calibration.model_weights, basis: "total_tokens" });
+  // carbon: 100 + 200 = 300 * 1.0 = 300; hydrogen: 300 * 0.4 = 120 -> 420 weighted vs 600 raw.
+  check("weighted_tokens weights carbon vs hydrogen per turn", mwWin.total_tokens === 600 && mwWin.weighted_tokens === 420, JSON.stringify(mwWin));
+  const mwEst = estimateFor(mwWin, capFor(mwCal.calibration, null, "cap_5h_tokens"));
+  check("estimateFor uses weighted_tokens when model_weights set", mwEst.used === 420 && mwEst.pct === 42, JSON.stringify(mwEst));
   const userCap = (cap, basis = "non_cache_tokens") => ({ cap, basis, source: "calibrated_est" });
   const est = estimateFor(w5, userCap(6600));
   check("calibrated estimate: 3300 of 6600 = 50%", est.status === "ok" && est.pct === 50 && est.used === 3300 && est.source === "calibrated_est", JSON.stringify(est));

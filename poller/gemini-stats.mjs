@@ -52,9 +52,9 @@ export const BRAIN_DIR =
   process.env.CLAUDE_USAGE_GEMINI_BRAIN || join(homedir(), ".gemini", "antigravity", "brain");
 const STATS_PATH = join(dirname(CACHE_PATH), "stats.json");
 const INDEX_PATH = join(dirname(CACHE_PATH), "gemini-index.json");
-// v3 stores { ino, offset, seam, done, tail } per file for incremental tailing
-// and `incompleteAt`; a v2 index is discarded and rebuilt once.
-const INDEX_VERSION = 3;
+// v4 stores per-turn model in entries ([ts, inp, cr, out, model]) and `lastModel`
+// for incremental tailing; a v3 index is discarded and rebuilt once.
+const INDEX_VERSION = 4;
 const TRANSCRIPT_SEGMENTS = [".system_generated", "logs", "transcript.jsonl"];
 
 /** The 5h window moves turn by turn; two minutes keeps it fresh at ~nil cost. */
@@ -219,8 +219,11 @@ export function computeGemini(now = Date.now()) {
   // window), or a dated one inside this window means the sums undercount; say
   // so on the row instead of rendering a short total as exact.
   const undated = incomplete - incompleteAt.length;
+  const weightOpts = !configError && calibration?.model_weights
+    ? { model_weights: calibration.model_weights, basis: calibration.basis }
+    : null;
   const windowFor = (periodMs, anchor) => {
-    const w = geminiWindow(entries, now, periodMs, anchor, incompleteAt, replies);
+    const w = geminiWindow(entries, now, periodMs, anchor, incompleteAt, replies, weightOpts);
     return { ...w, partial: missingFiles > 0 || undated > 0 || w.incomplete > 0 };
   };
   const w5h = windowFor(WINDOW_5H_MS, anchors.reset_5h_at);
