@@ -49,3 +49,30 @@ frosted glass for a near-opaque panel in the same colours.
 
 ## Open questions
 - none
+
+---
+
+## Gemini token rows (2026-12-01)
+
+**Problem.** The PR #9 Gemini bars were rolled back: no credential-free quota
+endpoint exists. Antigravity's local `transcript.jsonl` files do record per-call
+token counts, which give exact local usage with no network.
+
+**Non-goals.** Google account quota; any network call, Google credential or RPC
+probing; a % without a user-set cap.
+
+**Assumptions.** Each `PLANNER_RESPONSE` line is one model call and its counts
+are that call's own (not cumulative): sample lines show `cache_read_tokens`
+growing while `input_tokens` shrinks across steps, consistent with per-call
+accounting. A transcript's mtime is at or after every `created_at` in it, so
+skipping files with mtime older than 7 days drops no in-window call.
+
+### Acceptance criteria
+- [x] G1: `poller/gemini-stats.mjs` scans `<brain>/*/.system_generated/logs/transcript.jsonl`, brain = `CLAUDE_USAGE_GEMINI_BRAIN` or `homedir()/.gemini/antigravity/brain`; every path segment lstat'ed and symlinks skipped.
+- [x] G2: files with mtime older than 7 days are not opened; others are cached in `cache/gemini-index.json` by path + mtime + size, and an unchanged file is not re-read.
+- [x] G3: rolling windows `(now-5h, now]` and `(now-7d, now]` report input, cache_read, output, total (= all three), non_cache (= input + output), turns, oldest_at, rolloff_at. Entries with missing/negative/non-integer counts or bad dates are skipped and counted, never summed as 0. Corrupt lines are counted and skipped.
+- [x] G4: `config.gemini.cap_5h_tokens` / `cap_7d_tokens` / `token_basis` (default `non_cache_tokens`) give `est_*` `{status:"ok", pct}`; absent caps give `{status:"uncalibrated"}` with no pct; malformed values give uncalibrated plus `last_error`.
+- [x] G5: `poll.mjs` runs the scan (2-minute gate) in its own try/catch and merges `gemini` into `cache/stats.json`; `stats.mjs` rescans preserve it. No new widget command.
+- [x] G6: widget renders `Gemini 5h` / `Gemini 7d` rows below the stats strip: uncalibrated `142k tok · 18t`, no bar; calibrated blue bar, EST chip, `XX% (142k)`. Hidden when brain dir absent; dims when older than 10 min.
+- [x] G7: section height fixed at 48px uncalibrated (58 both caps, 53 one).
+- [x] G8: `tools/check-gemini-stats.mjs` covers G1-G6 plus no fragments and balanced backticks; all `tools/check-*.mjs` pass.

@@ -291,6 +291,99 @@ function StatsRow({ stats }) {
   );
 }
 
+// ---------------------------------------------------------------------------
+// Gemini rows. Token totals from this Mac's Antigravity transcripts, computed
+// by poller/gemini-stats.mjs into stats.json `gemini`. Never an account quota:
+// without a configured cap the rows show counts only, and a % is drawn only
+// against that user-set cap, chipped EST.
+// ---------------------------------------------------------------------------
+
+/** Poller rescans every 2 minutes; well past that means it stopped. */
+const GEMINI_STALE_MINUTES = 10;
+
+/** 950 -> "950", 9412 -> "9.4k", 142318 -> "142k", 1234567 -> "1.2M". */
+function fmtTokens(n) {
+  if (typeof n !== "number" || !Number.isFinite(n) || n < 0) return null;
+  if (n < 1000) return String(n);
+  if (n < 10000) return `${(n / 1000).toFixed(1)}k`;
+  if (n < 999500) return `${Math.round(n / 1000)}k`;
+  return `${(n / 1e6).toFixed(1)}M`;
+}
+
+const GEMINI_ROWS = [
+  { key: "w5h", est: "est_5h", label: "Gemini 5h", span: "5 hours" },
+  { key: "w7d", est: "est_7d", label: "Gemini 7d", span: "7 days" },
+];
+
+function geminiTitle(w, row, est, gemini) {
+  const n = (x) => (typeof x === "number" ? x.toLocaleString("en-US") : "—");
+  const lines = [
+    `Gemini, last ${row.span}: ${n(w.non_cache_tokens)} non-cache tokens (input ${n(w.input_tokens)} + output ${n(w.output_tokens)}), plus ${n(w.cache_read_tokens)} cache reads; ${n(w.turns)} model turns.`,
+  ];
+  if (w.rolloff_at) lines.push(`Oldest turn rolls off ${fmtWhen(w.rolloff_at)}.`);
+  if (est?.status === "ok") {
+    lines.push(`EST: ${n(est.used)} ${est.basis.replace(/_/g, " ")} of your configured cap ${n(est.cap)}. Not a reading from Google.`);
+  }
+  if (w.partial) lines.push("Partial: a transcript could not be read.");
+  lines.push("From this Mac's Antigravity transcripts only.");
+  if (gemini.last_error) lines.push(gemini.last_error);
+  return lines.join("\n");
+}
+
+function GeminiRow({ row, gemini }) {
+  const w = gemini[row.key];
+  const est = gemini[row.est];
+  const calibrated = est?.status === "ok";
+  const tok = fmtTokens(calibrated ? est.used : w?.non_cache_tokens);
+  const turns = typeof w?.turns === "number" ? w.turns : null;
+  return (
+    <div className="cw-gem-row" title={w ? geminiTitle(w, row, est, gemini) : "Gemini scan unavailable."}>
+      <div className="cw-gem-top">
+        <span className="cw-gem-label">{row.label}</span>
+        {calibrated && <span className="cw-gem-chip">est</span>}
+        {w?.partial && <span className="cw-gem-chip">partial</span>}
+        {calibrated ? (
+          <span className="cw-gem-value">
+            {est.pct}%<span className="cw-gem-sub"> ({tok})</span>
+          </span>
+        ) : (
+          <span className="cw-gem-value">
+            {tok ?? "—"}
+            <span className="cw-gem-sub"> tok · {turns ?? "—"}t</span>
+          </span>
+        )}
+      </div>
+      {calibrated && (
+        <div className="cw-gem-track">
+          <div
+            className="cw-gem-fill"
+            data-level={levelFor(est.pct)}
+            style={{ width: `${Math.max(0, Math.min(100, est.pct))}%` }}
+          />
+        </div>
+      )}
+    </div>
+  );
+}
+
+/**
+ * Two rows under the Claude section. Hidden entirely when there is no
+ * Antigravity brain dir (status "no_source") or no gemini block yet: an empty
+ * section for a tool the user does not run is noise, and zeros would be a lie.
+ */
+function GeminiSection({ gemini }) {
+  if (!gemini || gemini.status === "no_source") return null;
+  const ageMin = (Date.now() - Date.parse(gemini.computed_at ?? "")) / 60000;
+  const stale = !(ageMin < GEMINI_STALE_MINUTES);
+  return (
+    <div className="cw-gem" data-stale={stale ? "true" : undefined}>
+      {GEMINI_ROWS.map((row) => (
+        <GeminiRow key={row.key} row={row} gemini={gemini} />
+      ))}
+    </div>
+  );
+}
+
 /** Bar colour ramps within the brand family as usage climbs. */
 function levelFor(pct) {
   if (pct >= 90) return "crit";
@@ -682,6 +775,8 @@ export const render = ({ output }) => {
 
         {hasData && <StatsRow stats={stats} />}
 
+        <GeminiSection gemini={stats?.gemini} />
+
         {/* ---- character stage: kept visually separate from the data ---- */}
         <div className="cw-stage">
           <div className="cw-floor" />
@@ -884,6 +979,42 @@ const CSS = `
   font-size: 9.5px; color: var(--text-2);
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
+
+/* Gemini rows: a second provider, so cool blue rather than Claude's coral,
+   and quieter type than the Claude bars. Every height here is fixed, so the
+   section is exactly 48px uncalibrated (8 margin + 1 rule + 6 pad + 15 row +
+   3 gap + 15 row), 58px with both caps set, 53px with one: the server-monitor
+   widget below is positioned against these numbers. Change one, update README. */
+.cw-gem {
+  display: flex; flex-direction: column; gap: 3px;
+  margin: 8px 16px 0;
+  border-top: 1px solid var(--track);
+  padding-top: 6px;
+}
+.cw-gem[data-stale="true"] { opacity: 0.5; }
+.cw-gem-top {
+  display: flex; align-items: center; gap: 6px;
+  height: 15px; line-height: 15px; overflow: hidden;
+}
+.cw-gem-label { font-size: 11.5px; font-weight: 500; color: var(--text-2); letter-spacing: -0.01em; }
+.cw-gem-chip {
+  font-size: 8.5px; font-weight: 600; letter-spacing: 0.05em; line-height: 11px;
+  text-transform: uppercase;
+  color: #9DBBF5;
+  border: 1px solid rgba(127,168,245,0.45);
+  border-radius: 3px; padding: 0 3px;
+}
+.cw-gem-value {
+  margin-left: auto;
+  font-size: 11.5px; font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.cw-gem-sub { font-weight: 400; color: var(--text-2); }
+.cw-gem-track { height: 3px; margin-top: 2px; border-radius: 2px; background: var(--track); overflow: hidden; }
+.cw-gem-fill { height: 100%; border-radius: 2px; background: #7FA8F5; }
+.cw-gem-fill[data-level="warn"] { background: #D9924A; }
+.cw-gem-fill[data-level="crit"] { background: #C4553F; }
 
 .cw-empty { font-size: 12px; color: var(--text-2); line-height: 1.5; padding: 6px 0 2px; }
 .cw-empty-hint { display: block; font-size: 11px; opacity: 0.85; }

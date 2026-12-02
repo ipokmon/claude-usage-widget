@@ -23,6 +23,7 @@
 
 import { paceFor } from "./stats-lib.mjs";
 import { runStatsIfDue } from "./stats.mjs";
+import { runGeminiIfDue } from "./gemini-stats.mjs";
 import {
   METRICS,
   LABELS,
@@ -112,6 +113,16 @@ async function main() {
     if (statsError) logErr(statsError);
   } catch (e) {
     logErr(`stats: ${e?.message ?? e}`);
+  }
+
+  // Gemini token totals from local Antigravity transcripts, merged into the
+  // same stats.json. Runs after the Claude stats write so neither clobbers the
+  // other, and in its own try/catch: Gemini must never break Claude polling.
+  try {
+    const geminiError = runGeminiIfDue();
+    if (geminiError) logErr(geminiError);
+  } catch (e) {
+    logErr(`gemini: ${e?.message ?? e}`);
   }
 
   const cached = readCache();

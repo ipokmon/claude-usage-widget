@@ -190,7 +190,10 @@ export function runStatsIfDue(now = Date.now(), { force = false } = {}) {
   const age = now - Date.parse(prev?.computed_at ?? "");
   if (!force && age >= 0 && age < STATS_INTERVAL_MS) return null;
   try {
-    writeJsonAtomic(STATS_PATH, computeStats(now));
+    // `gemini` is written into the same file by gemini-stats.mjs on its own
+    // gate; carry it across so a Claude rescan never blanks it.
+    const gemini = prev?.gemini;
+    writeJsonAtomic(STATS_PATH, gemini ? { ...computeStats(now), gemini } : computeStats(now));
     return null;
   } catch (e) {
     const msg = `stats scan failed: ${e.message}`;
