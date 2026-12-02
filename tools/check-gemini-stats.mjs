@@ -564,7 +564,7 @@ try {
   const vg = src.slice(src.indexOf("function ValueGroup"), src.indexOf("const CLAUDE_LABELS"));
   check("ValueGroup: tokens before the %, null % is a dash not 0%", vg.indexOf('className="cw-tok"') > 0 && vg.indexOf('className="cw-tok"') < vg.indexOf('className="cw-metric-pct"') && /typeof pct === "number" \? `\$\{pct\}%` : "—"/.test(vg));
   check("tooltip distinguishes default vs configured cap", src.includes('est.source === "calibrated_est"') && src.includes("default reference cap"));
-  check("section hidden when brain dir absent", /if \(!gemini \|\| gemini\.status === "no_source"\) return null;/.test(src));
+  check("section hidden when brain dir absent", /function geminiVisible\(gemini\) \{\s*return Boolean\(gemini\) && gemini\.status !== "no_source";\s*\}/.test(src) && /if \(!geminiVisible\(gemini\)\) return null;/.test(src));
   // Sum the real declarations, not the comment. The section now sits inside
   // .cw-metrics, so it costs the stack's gap + 2 rows (top height + its
   // margin-bottom + track) + its own inner gap, and carries no margin, rule or

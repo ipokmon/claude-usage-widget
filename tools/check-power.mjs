@@ -43,7 +43,9 @@ for (const [input, want] of cases) {
 }
 
 // ---- AC1: command emits a power segment, and render splits it off ----------
-const consts = ["const STATS_SEPARATOR", "const POWER_SEPARATOR"].map((s) => topLevel(s, ";\n")).join("\n");
+const consts = ["const STATS_SEPARATOR", "const POWER_SEPARATOR", "const POLLER_SEPARATOR", "const POLLER_LABEL"]
+  .map((s) => topLevel(s, ";\n"))
+  .join("\n");
 // `return` would hit ASI before the expression's first line break, so rebind it.
 const commandDecl = topLevel("export const command =", ";\n").replace("export const command =", "const command =");
 const command = new Function(`const PROJECT = ${JSON.stringify(ROOT)};\n${consts}\n${commandDecl}\nreturn command;`)();
@@ -54,13 +56,17 @@ const POWER_SEPARATOR = new Function(`${consts}; return POWER_SEPARATOR;`)();
 const STATS_SEPARATOR = new Function(`${consts}; return STATS_SEPARATOR;`)();
 // Mirror render's split exactly; check the real render uses the same two lines.
 const [usageRaw = "", rest = ""] = run.stdout.split(STATS_SEPARATOR);
-const [statsRaw = "", powerRaw = ""] = rest.split(POWER_SEPARATOR);
+const POLLER_SEPARATOR = new Function(`${consts}; return POLLER_SEPARATOR;`)();
+const [statsRaw = "", powerAndPoller = ""] = rest.split(POWER_SEPARATOR);
+const [powerRaw = ""] = powerAndPoller.split(POLLER_SEPARATOR);
 check(
   src.includes('const [usageRaw = "", rest = ""] = (output || "").split(STATS_SEPARATOR);') &&
-    src.includes('const [statsRaw = "", powerRaw = ""] = rest.split(POWER_SEPARATOR);'),
-  "render splits usage | stats | power in that order",
+    src.includes('const [statsRaw = "", powerAndPoller = ""] = rest.split(POWER_SEPARATOR);') &&
+    src.includes('const [powerRaw = "", pollerRaw = ""] = powerAndPoller.split(POLLER_SEPARATOR);'),
+  "render splits usage | stats | power | poller in that order",
 );
 check(!statsRaw.includes("pmset") && !statsRaw.includes("Power'"), "power line does not leak into stats segment");
+check(!powerRaw.includes("loaded"), "poller word does not leak into power segment");
 check(!usageRaw.includes(POWER_SEPARATOR), "power separator does not leak into usage segment");
 // Needs pmset (any Mac). The expected value comes from pmset directly, so a
 // wrong mapping fails on whichever power source the machine is on right now.

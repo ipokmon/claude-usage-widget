@@ -38,10 +38,17 @@ const PROJECT = "/Users/ivanwu/claude/agents/claude-usage-widget";
 // 2026-10-20 audit measured the always-on animations at ~10% CPU.
 const STATS_SEPARATOR = "@@CW_STATS@@";
 const POWER_SEPARATOR = "@@CW_POWER@@";
+// Whether launchd has the Claude poller loaded. Last, so the older segments keep
+// their positions. Only launchctl's "no such service" status (113) counts as
+// unloaded; any other failure prints "unknown" and never hides the Claude rows.
+const POLLER_SEPARATOR = "@@CW_POLLER@@";
+const POLLER_LABEL = "com.claude-usage-poller";
 export const command =
   `cat "${PROJECT}/cache/usage.json" 2>/dev/null || echo '{"__nocache":true}'; ` +
   `echo; echo '${STATS_SEPARATOR}'; cat "${PROJECT}/cache/stats.json" 2>/dev/null || echo null; ` +
-  `echo; echo '${POWER_SEPARATOR}'; pmset -g batt 2>/dev/null | head -n 1`;
+  `echo; echo '${POWER_SEPARATOR}'; pmset -g batt 2>/dev/null | head -n 1; ` +
+  `echo '${POLLER_SEPARATOR}'; launchctl list ${POLLER_LABEL} >/dev/null 2>&1; ` +
+  `case $? in 0) echo loaded;; 113) echo unloaded;; *) echo unknown;; esac`;
 
 // The render tick, not the fetch tick. This only re-reads a ~1KB local file,
 // so the cost is nil, and halving it halves the tail latency between the poller
@@ -91,6 +98,43 @@ function powerSourceFor(text) {
   if (line.includes("'AC Power'") || line.includes("'UPS Power'")) return "ac";
   return null;
 }
+
+/** "loaded" | "unloaded" | "unknown" from the poller segment of `command`. */
+function pollerStateFor(text) {
+  const word = (text || "").trim();
+  return word === "loaded" || word === "unloaded" ? word : "unknown";
+}
+
+/** With the poller state unknown, a cache this old counts as switched off. */
+const CLAUDE_OFF_STALE_MS = 24 * 3600 * 1000;
+
+/**
+ * Why the Claude rows are hidden, or null to show them (Dec 27 cutover: Claude
+ * is cancelled, Gemini stays). Hiding needs Gemini to show instead, otherwise
+ * the card would be empty and the ordinary no-data message is the better answer.
+ *   poller_unloaded  launchd no longer has the poller: nothing will update it
+ *   no_cache         cache/usage.json is gone
+ *   stale_off        poller state unreadable AND fetched_at older than 24h
+ * A LOADED poller never hides on age: a poller that is running and failing is
+ * an expired cookie, and the existing stale badge must stay loud about that.
+ * `now` is passed in so the rule is testable.
+ */
+function claudeOffReason({ poller, noCache, fetchedAt, hasGemini, now }) {
+  if (!hasGemini) return null;
+  if (poller === "unloaded") return "poller_unloaded";
+  if (noCache) return "no_cache";
+  if (poller === "loaded") return null;
+  const fetched = Date.parse(fetchedAt ?? "");
+  if (Number.isFinite(fetched) && now - fetched > CLAUDE_OFF_STALE_MS) return "stale_off";
+  return null;
+}
+
+const CLAUDE_OFF_TEXT = {
+  poller_unloaded: "Claude tracking is off: launchd has no com.claude-usage-poller loaded. Showing Gemini only.",
+  no_cache: "Claude tracking is off: cache/usage.json does not exist. Showing Gemini only.",
+  stale_off:
+    "Claude tracking is off: cache/usage.json has not updated for over 24h and the poller state could not be read. Showing Gemini only.",
+};
 
 /** Theme boundary per spec: dark 20:00-07:00. Independent of activity. */
 function themeFor(h) {
@@ -446,8 +490,13 @@ function claudeTokenTitle(w, span) {
  * or no gemini block yet: an empty section for a tool the user does not run
  * is noise, and zeros would be a lie.
  */
+/** True when the Gemini rows will render; Claude-off hiding depends on it. */
+function geminiVisible(gemini) {
+  return Boolean(gemini) && gemini.status !== "no_source";
+}
+
 function GeminiSection({ gemini }) {
-  if (!gemini || gemini.status === "no_source") return null;
+  if (!geminiVisible(gemini)) return null;
   const ageMin = (Date.now() - Date.parse(gemini.computed_at ?? "")) / 60000;
   const stale = !(ageMin < GEMINI_STALE_MINUTES);
   return (
@@ -731,7 +780,8 @@ export const render = ({ output }) => {
   let cache = null;
   let parseError = false;
   const [usageRaw = "", rest = ""] = (output || "").split(STATS_SEPARATOR);
-  const [statsRaw = "", powerRaw = ""] = rest.split(POWER_SEPARATOR);
+  const [statsRaw = "", powerAndPoller = ""] = rest.split(POWER_SEPARATOR);
+  const [powerRaw = "", pollerRaw = ""] = powerAndPoller.split(POLLER_SEPARATOR);
   const power = powerSourceFor(powerRaw);
   const raw = usageRaw.trim();
   if (raw) {
@@ -754,6 +804,17 @@ export const render = ({ output }) => {
   const hasData = data && METRIC_ORDER.some((k) => data[k]);
   const stale = Boolean(cache?.stale);
   const noCache = Boolean(cache?.__nocache);
+  // Claude switched off (poller unloaded / cache gone): drop the Claude rows and
+  // their empty-state text so the card collapses to the Gemini rows. See README
+  // "Claude off" for the resulting card height.
+  const claudeOff = claudeOffReason({
+    poller: pollerStateFor(pollerRaw),
+    noCache,
+    fetchedAt: cache?.fetched_at,
+    hasGemini: geminiVisible(stats?.gemini),
+    now: Date.now(),
+  });
+  const showClaude = Boolean(hasData) && !claudeOff;
 
   return (
     <div
@@ -768,7 +829,12 @@ export const render = ({ output }) => {
       <div className="cw-card">
         <header className="cw-header">
           <div className="cw-title">AI Usage</div>
-          {hasData && stale && (
+          {claudeOff && (
+            <div className="cw-badge" data-off="true" title={CLAUDE_OFF_TEXT[claudeOff]}>
+              Claude off
+            </div>
+          )}
+          {showClaude && stale && (
             <div
               className="cw-badge"
               title={
@@ -784,7 +850,7 @@ export const render = ({ output }) => {
         </header>
 
         <div className="cw-metrics">
-          {!hasData && (
+          {!hasData && !claudeOff && (
             <div className="cw-empty">
               {parseError
                 ? "Cache file is unreadable."
@@ -807,7 +873,7 @@ export const render = ({ output }) => {
             </div>
           )}
 
-          {hasData &&
+          {showClaude &&
             METRIC_ORDER.map((key) => {
               const m = data[key];
               if (!m) return null;
@@ -858,7 +924,7 @@ export const render = ({ output }) => {
         </div>
 
         {/* trivia strip under all four bars, right above the room */}
-        {hasData && <StatsRow stats={stats} />}
+        {(showClaude || claudeOff) && <StatsRow stats={stats} />}
 
         {/* ---- character stage: kept visually separate from the data ---- */}
         <div className="cw-stage">
@@ -875,9 +941,11 @@ export const render = ({ output }) => {
         <footer className="cw-footer">
           <span>{ACTIVITY_LABEL[activity]}</span>
           <span className="cw-foot-right">
-            {hasData
+            {showClaude
               ? `${cache?.source === "manual" ? "manual" : "synced"} · ${fmtAgo(cache?.fetched_at)}`
-              : "—"}
+              : claudeOff
+                ? "Gemini only"
+                : "—"}
           </span>
         </footer>
       </div>
@@ -1086,7 +1154,10 @@ const CSS = `
    row = 15 top + 4 gap + 5 track), 0px when hidden. With gemini.reset_7d_at
    set, the 7d row adds a pace line of exactly 17px (4 margin + 13 line), so
    the anchored section is 83px. The server-monitor widget below is positioned
-   against that number. Change one, update README. */
+   against that number. Change one, update README.
+   With Claude switched off the Claude rows and the stack gap above this
+   section are gone, so it is 9px shorter (57px, or 74px anchored) and the
+   card ends 83px higher than the Claude-on card (README "Claude off"). */
 .cw-root[data-theme="light"] { --gemini: #4B8BF5; }
 .cw-root[data-theme="dark"]  { --gemini: #5B9BF8; }
 .cw-gem {
