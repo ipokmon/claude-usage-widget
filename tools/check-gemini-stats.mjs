@@ -15,7 +15,7 @@
 // CLAUDE_USAGE_CONFIG / CLAUDE_USAGE_GEMINI_BRAIN / CLAUDE_PROJECTS_DIR before
 // the poller modules are imported, so this never reads real transcripts.
 
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, appendFileSync, symlinkSync, chmodSync, utimesSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, appendFileSync, symlinkSync, chmodSync, utimesSync, rmSync, statSync, renameSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -35,8 +35,27 @@ mkdirSync(process.env.CLAUDE_PROJECTS_DIR);
 const lib = await import("../poller/gemini-stats-lib.mjs");
 const scan = await import("../poller/gemini-stats.mjs");
 const { runStatsIfDue } = await import("../poller/stats.mjs");
-const { parseGeminiTranscript, windowTotals, readCalibration, estimateFor, capFor, activityFor, DEFAULT_CAPS, WINDOW_5H_MS, WINDOW_7D_MS } = lib;
+const {
+  parseGeminiTranscript,
+  windowTotals,
+  readCalibration,
+  estimateFor,
+  capFor,
+  activityFor,
+  advanceWindow,
+  anchoredTotals,
+  geminiWindow,
+  geminiPace,
+  readResetAnchors,
+  mergeGeminiParts,
+  GEMINI_CODEC,
+  DEFAULT_CAPS,
+  WINDOW_5H_MS,
+  WINDOW_7D_MS,
+} = lib;
 const { localDateKey, recentDateKeys } = await import("../poller/stats-lib.mjs");
+const { effective, splitAtLastNewline, planRead } = await import("../poller/jsonl-tail.mjs");
+const INDEX = join(CACHE_DIR, "gemini-index.json");
 
 let failed = 0;
 function check(name, ok, detail = "") {
@@ -117,6 +136,86 @@ try {
   check("7d includes 5h-boundary and 6d entries, not the 7d boundary", w7.turns === 4 && w7.non_cache_tokens === 3300 + 4400 + 8800, JSON.stringify(w7));
   const empty = windowTotals([], NOW, WINDOW_5H_MS);
   check("empty window is zero turns with null oldest_at", empty.turns === 0 && empty.oldest_at === null && empty.rolloff_at === null, JSON.stringify(empty));
+  check("rolling window says so", w5.mode === "rolling" && !("resets_at" in w5), JSON.stringify(w5));
+  const inc = windowTotals([], NOW, WINDOW_5H_MS, [NOW - H, NOW - 3 * 24 * H, NOW + H]);
+  check("in-window unusable calls counted per window (future excluded)", inc.incomplete === 1 && windowTotals([], NOW, WINDOW_7D_MS, [NOW - H, NOW - 3 * 24 * H]).incomplete === 2, JSON.stringify(inc));
+
+  // --- reset anchors: advanceWindow ------------------------------------------
+  console.log("advanceWindow");
+  let aw = advanceWindow(iso(NOW - 12 * H), WINDOW_5H_MS, NOW);
+  check("anchor 12h ago, 5h period: window [now-2h, now+3h)", aw?.start_ms === NOW - 2 * H && aw.end_ms === NOW + 3 * H, JSON.stringify(aw));
+  check("ISO fields match the ms bounds", aw?.window_start === new Date(NOW - 2 * H).toISOString() && aw.resets_at === new Date(NOW + 3 * H).toISOString(), JSON.stringify(aw));
+  aw = advanceWindow(iso(NOW + 12 * H), WINDOW_5H_MS, NOW);
+  check("anchor in the future steps backward: [now-3h, now+2h)", aw?.start_ms === NOW - 3 * H && aw.end_ms === NOW + 2 * H, JSON.stringify(aw));
+  aw = advanceWindow(iso(NOW), WINDOW_5H_MS, NOW);
+  check("now exactly on a reset: the new window has begun [now, now+5h)", aw?.start_ms === NOW && aw.end_ms === NOW + 5 * H, JSON.stringify(aw));
+  aw = advanceWindow(iso(NOW), WINDOW_5H_MS, NOW - 1);
+  check("1ms before a reset: still the old window", aw?.end_ms === NOW && aw.start_ms === NOW - 5 * H, JSON.stringify(aw));
+  aw = advanceWindow(iso(NOW - 3 * WINDOW_7D_MS - H), WINDOW_7D_MS, NOW);
+  check("7d steps forward in whole periods from an old anchor", aw?.end_ms === NOW + WINDOW_7D_MS - H && aw.end_ms - aw.start_ms === WINDOW_7D_MS, JSON.stringify(aw));
+  // US DST ended 2026-11-01: exact-ms stepping keeps the UTC instant, never 7 local days.
+  aw = advanceWindow("2026-10-31T00:00:00Z", WINDOW_7D_MS, Date.parse("2026-11-05T12:00:00Z"));
+  check("7d across a DST change stays exactly 604800000ms", aw?.resets_at === "2026-11-07T00:00:00.000Z" && aw.end_ms - aw.start_ms === 604_800_000, JSON.stringify(aw));
+  aw = advanceWindow("2026-12-02T05:34:00+08:00", WINDOW_5H_MS, Date.parse("2026-12-01T21:00:00Z"));
+  check("offset timezone honoured", aw?.resets_at === "2026-12-01T21:34:00.000Z", JSON.stringify(aw));
+  check("anchor without a timezone is rejected, not read as local time", advanceWindow("2026-12-02T05:34:00", WINDOW_5H_MS, NOW) === null);
+  check("garbage anchor -> null", advanceWindow("soon", WINDOW_5H_MS, NOW) === null && advanceWindow(null, WINDOW_5H_MS, NOW) === null);
+  check("non-positive or fractional period -> null", advanceWindow(iso(NOW), 0, NOW) === null && advanceWindow(iso(NOW), 1.5, NOW) === null);
+
+  console.log("anchored totals");
+  const anchor5 = iso(NOW + 2 * H); // window [now-3h, now+2h)
+  const aEntries = [
+    [NOW - 3 * H - 1, 1, 0, 1], // 1ms before window_start: previous window
+    [NOW - 3 * H, 10, 5, 1], // exactly window_start: included
+    [NOW, 100, 0, 10], // now: included
+    [NOW + 2 * H + 500, 9999, 0, 9], // future now; the first call of the next window
+  ];
+  const at = anchoredTotals(aEntries, NOW, WINDOW_5H_MS, anchor5, [NOW - H, NOW - 4 * H]);
+  check("anchored sums [window_start, now]", at?.turns === 2 && at.non_cache_tokens === 121 && at.total_tokens === 126, JSON.stringify(at));
+  check("anchored exposes window_start / resets_at, no rolloff", at?.mode === "anchored" && at.window_start === new Date(NOW - 3 * H).toISOString() && at.resets_at === new Date(NOW + 2 * H).toISOString() && at.rolloff_at === null, JSON.stringify(at));
+  check("anchored incomplete counts only in-window unusable calls", at?.incomplete === 1, JSON.stringify(at));
+  const rolled = anchoredTotals(aEntries, NOW + 2 * H, WINDOW_5H_MS, anchor5);
+  check("after the reset the window rolls forward and usage restarts at 0", rolled?.turns === 0 && rolled.non_cache_tokens === 0 && rolled.window_start === new Date(NOW + 2 * H).toISOString(), JSON.stringify(rolled));
+  const rolled2 = anchoredTotals(aEntries, NOW + 2 * H + 1000, WINDOW_5H_MS, anchor5);
+  check("...and counts the new window's own calls", rolled2?.turns === 1 && rolled2.non_cache_tokens === 10008, JSON.stringify(rolled2));
+  check("rolling and anchored differ on the same data", windowTotals(aEntries, NOW, WINDOW_5H_MS).turns === 3 && at.turns === 2);
+  check("geminiWindow: no anchor -> rolling", geminiWindow(aEntries, NOW, WINDOW_5H_MS, null).mode === "rolling");
+  check("geminiWindow: anchor -> anchored", geminiWindow(aEntries, NOW, WINDOW_5H_MS, anchor5).mode === "anchored");
+
+  console.log("reset anchor config");
+  const ra = readResetAnchors({ gemini: { reset_5h_at: "2026-12-02T05:34:00Z", reset_7d_at: null } });
+  check("valid 5h anchor, null 7d stays rolling", ra.error === null && ra.anchors.reset_5h_at === "2026-12-02T05:34:00Z" && ra.anchors.reset_7d_at === null, JSON.stringify(ra));
+  check("no gemini block / empty string -> no anchors, no error", readResetAnchors({}).error === null && readResetAnchors({ gemini: { reset_7d_at: "" } }).anchors.reset_7d_at === null);
+  const raBad = readResetAnchors({ gemini: { reset_7d_at: "2026-12-09T00:00:00" } });
+  check("anchor without timezone is a config error naming the key", /reset_7d_at/.test(raBad.error ?? "") && raBad.anchors.reset_7d_at === null, JSON.stringify(raBad));
+  check("numeric anchor is a config error", readResetAnchors({ gemini: { reset_5h_at: 1764653640000 } }).error !== null);
+
+  console.log("gemini pace");
+  const w7a = { mode: "anchored", window_start: new Date(NOW - 3.5 * 24 * H).toISOString(), resets_at: new Date(NOW + 3.5 * 24 * H).toISOString() };
+  const gp = geminiPace(w7a, { status: "ok", pct: 50 }, NOW);
+  check("anchored 7d: 50% at half-time projects 100% via paceFor", gp?.status === "ok" && gp.projected_pct === 100, JSON.stringify(gp));
+  check("rolling 7d has no pace (null, no line)", geminiPace({ mode: "rolling" }, { status: "ok", pct: 50 }, NOW) === null);
+  check("no estimate -> pace unknown, not a projection from 0", geminiPace(w7a, { status: "uncalibrated" }, NOW)?.status === "unknown");
+  check("first day of the window -> too_early", geminiPace({ ...w7a, window_start: new Date(NOW - H).toISOString() }, { status: "ok", pct: 5 }, NOW)?.status === "too_early");
+
+  // --- incremental tailing: pure parts ---------------------------------------
+  console.log("tail (pure)");
+  const sp = splitAtLastNewline(Buffer.from("a\nb\nhalf"));
+  check("split at last newline keeps the unterminated rest", sp.complete.toString() === "a\nb\n" && sp.rest.toString() === "half");
+  check("no newline: all rest", splitAtLastNewline(Buffer.from("half")).complete.length === 0);
+  const prevE = { ino: 7, size: 100, mtimeMs: 1, offset: 90, seam: "", done: {} };
+  check("planRead: unchanged -> hit", planRead(prevE, { ino: 7, size: 100, mtimeMs: 1 }) === "hit");
+  check("planRead: grew, same inode -> append", planRead(prevE, { ino: 7, size: 150, mtimeMs: 2 }) === "append");
+  check("planRead: new inode (rotated) -> full", planRead(prevE, { ino: 8, size: 150, mtimeMs: 2 }) === "full");
+  check("planRead: shrank (truncated) -> full", planRead(prevE, { ino: 7, size: 50, mtimeMs: 2 }) === "full");
+  check("planRead: same size, new mtime (rewritten) -> full", planRead(prevE, { ino: 7, size: 100, mtimeMs: 2 }) === "full");
+  check("planRead: old index shape / no entry -> full", planRead({ mtimeMs: 1, size: 100 }, { ino: 7, size: 150, mtimeMs: 2 }) === "full" && planRead(undefined, { ino: 7, size: 1, mtimeMs: 1 }) === "full");
+  const pa = [planner(NOW - H, 1, 2, 3, 0, ["run_command"]), "{bad", JSON.stringify({ type: "PLANNER_RESPONSE", created_at: iso(NOW - H), input_tokens: 1 })];
+  const pb = [planner(NOW - 2 * H, 4, 5, 6, 1, ["edit_file"]), JSON.stringify({ type: "PLANNER_RESPONSE", created_at: "x" })];
+  check(
+    "mergeGeminiParts(parse(a), parse(b)) equals parse(a + b)",
+    JSON.stringify(mergeGeminiParts(parseGeminiTranscript(pa.join("\n") + "\n"), parseGeminiTranscript(pb.join("\n")))) === JSON.stringify(parseGeminiTranscript([...pa, ...pb].join("\n"))),
+  );
 
   // --- calibration -----------------------------------------------------------
   console.log("calibration");
@@ -182,6 +281,7 @@ try {
   let stats = JSON.parse(readFileSync(STATS, "utf8"));
   let g = stats.gemini;
   check("first run: no error", err === null && g?.status === "ok", err ?? JSON.stringify(g));
+  check("no anchors configured: rolling windows, no pace line", g.w5h.mode === "rolling" && g.w7d.mode === "rolling" && g.pace_7d === null, JSON.stringify({ m: g.w5h.mode, p: g.pace_7d }));
   check("Claude stats keys preserved in stats.json", stats.streak?.days === 4, JSON.stringify(stats.streak));
   check("symlinked dir and symlinked transcript both skipped", g.scanned.symlinks_skipped === 2, JSON.stringify(g.scanned));
   check("file older than 14d skipped by mtime, never opened; 10-day-old file listed", g.scanned.skipped_old === 1 && g.scanned.files === 3, JSON.stringify(g.scanned));
@@ -214,7 +314,69 @@ try {
   appendFileSync(fileA, `${planner(NOW - 10 * 60 * 1000, 10, 0, 5, 9)}\n`);
   err = scan.runGeminiIfDue(NOW + 2000, { force: true });
   g = JSON.parse(readFileSync(STATS, "utf8")).gemini;
-  check("appended file is re-read, the other is not", g.scanned.reparsed === 1 && g.w5h.turns === 2 && g.w5h.non_cache_tokens === 1115, JSON.stringify(g.scanned));
+  check("appended file is tailed (only new bytes read), the others not read", g.scanned.reparsed === 0 && g.scanned.tailed === 1 && g.w5h.turns === 2 && g.w5h.non_cache_tokens === 1115, JSON.stringify(g.scanned));
+
+  // --- incremental tailing against real files --------------------------------
+  console.log("tail (scanner)");
+  const run = (t) => {
+    const e = scan.runGeminiIfDue(t, { force: true });
+    return { err: e, g: JSON.parse(readFileSync(STATS, "utf8")).gemini };
+  };
+  const entryFor = (f) => JSON.parse(readFileSync(INDEX, "utf8")).files[f];
+  const sameAsFull = (f) =>
+    JSON.stringify(effective(entryFor(f), GEMINI_CODEC)) === JSON.stringify(parseGeminiTranscript(readFileSync(f, "utf8")));
+  const fileT = session("t", [planner(NOW - 20 * 60 * 1000, 7, 0, 3, 1)]);
+  let r = run(NOW + 2100);
+  check("new file: full parse", r.g.scanned.reparsed === 1 && r.g.scanned.tailed === 0 && r.g.w5h.non_cache_tokens === 1125, JSON.stringify(r.g.scanned));
+  const lineT = planner(NOW - 5 * 60 * 1000, 20, 0, 2, 2);
+  appendFileSync(fileT, lineT.slice(0, 40));
+  r = run(NOW + 2200);
+  check(
+    "half-written last line: tailed, counted bad, nothing summed from it",
+    r.g.scanned.tailed === 1 && r.g.scanned.reparsed === 0 && r.g.scanned.bad_lines === 2 && r.g.w5h.non_cache_tokens === 1125,
+    JSON.stringify(r.g.scanned)
+  );
+  check("tailed entry (with its fragment) equals a full parse", sameAsFull(fileT));
+  appendFileSync(fileT, `${lineT.slice(40)}\n`);
+  r = run(NOW + 2300);
+  check(
+    "completed line: re-read from its start, summed once, bad line gone",
+    r.g.scanned.tailed === 1 && r.g.scanned.bad_lines === 1 && r.g.w5h.non_cache_tokens === 1147 && r.g.w5h.turns === 4,
+    JSON.stringify({ s: r.g.scanned, w: r.g.w5h })
+  );
+  check("offset is end of file after a newline, no pending tail", entryFor(fileT).offset === statSync(fileT).size && entryFor(fileT).tail === null);
+  check("tailed entry equals a full parse", sameAsFull(fileT));
+  const uline = Buffer.from(`${JSON.stringify({ type: "USER_INPUT", created_at: iso(NOW), content: "héllo ✓ 日本" })}\n`);
+  const cut = uline.indexOf(Buffer.from("✓")) + 1; // inside the 3-byte character
+  appendFileSync(fileT, uline.subarray(0, cut));
+  run(NOW + 2400);
+  appendFileSync(fileT, uline.subarray(cut));
+  r = run(NOW + 2450);
+  check("a multi-byte character split across two appends parses cleanly", r.g.scanned.bad_lines === 1 && sameAsFull(fileT), JSON.stringify(r.g.scanned));
+  const before = statSync(fileT);
+  const rewritten = [other(NOW - H), ...[1, 2, 3].map((i) => planner(NOW - 30 * 60 * 1000, i * 100, 0, 0, i)), other(NOW)];
+  writeFileSync(fileT, `${rewritten.join("\n")}\n`); // truncate + write: same inode
+  r = run(NOW + 2460);
+  check(
+    "rewritten in place (same inode, grew): seam mismatch forces a full parse",
+    statSync(fileT).ino === before.ino && statSync(fileT).size > before.size && r.g.scanned.reparsed === 1 && r.g.scanned.tailed === 0 && r.g.w5h.non_cache_tokens === 1115 + 600,
+    JSON.stringify({ s: r.g.scanned, w: r.g.w5h.non_cache_tokens })
+  );
+  writeFileSync(fileT, `${planner(NOW - 30 * 60 * 1000, 1, 0, 0, 1)}\n`);
+  r = run(NOW + 2470);
+  check("truncated (shrank): full parse", r.g.scanned.reparsed === 1 && r.g.w5h.non_cache_tokens === 1116, JSON.stringify(r.g.scanned));
+  const inoOld = statSync(fileT).ino;
+  writeFileSync(`${fileT}.new`, `${[planner(NOW - 30 * 60 * 1000, 1, 0, 0, 1), planner(NOW - 20 * 60 * 1000, 4, 0, 0, 2)].join("\n")}\n`);
+  renameSync(`${fileT}.new`, fileT);
+  r = run(NOW + 2480);
+  check("rotated (new inode, grew): full parse, not an append", statSync(fileT).ino !== inoOld && r.g.scanned.reparsed === 1 && r.g.scanned.tailed === 0 && r.g.w5h.non_cache_tokens === 1120, JSON.stringify(r.g.scanned));
+  const longAgo = (NOW - 24 * H) / 1000;
+  utimesSync(INDEX, longAgo, longAgo);
+  r = run(NOW + 2490);
+  check("nothing changed: no file read and the index is not rewritten", r.g.scanned.reparsed === 0 && r.g.scanned.tailed === 0 && statSync(INDEX).mtimeMs === longAgo * 1000, JSON.stringify(r.g.scanned));
+  rmSync(join(BRAIN, "t"), { recursive: true });
+  r = run(NOW + 2495);
+  check("a pruned file does rewrite the index", statSync(INDEX).mtimeMs !== longAgo * 1000 && !(fileT in JSON.parse(readFileSync(INDEX, "utf8")).files) && r.g.w5h.non_cache_tokens === 1115);
 
   check("clean counts are not flagged partial", g.w5h.partial === false && g.w7d.partial === false, JSON.stringify(g.w5h));
   const fileBad = session("bad", [JSON.stringify({ type: "PLANNER_RESPONSE", created_at: iso(NOW - H), input_tokens: 5, cache_read_tokens: null, output_tokens: 1 })]);
@@ -223,7 +385,16 @@ try {
   check("a call with unusable counts flags both windows partial", g.w5h.partial === true && g.w7d.partial === true && g.scanned.incomplete === 1, JSON.stringify(g.scanned));
   rmSync(dirname(dirname(dirname(fileBad))), { recursive: true });
   scan.runGeminiIfDue(NOW + 2600, { force: true });
+  const fileBad7 = session("bad7", [JSON.stringify({ type: "PLANNER_RESPONSE", created_at: iso(NOW - 3 * 24 * H), input_tokens: 5, cache_read_tokens: null, output_tokens: 1 })]);
+  r = run(NOW + 2610);
+  check("an unusable call 3 days ago flags 7d partial, not 5h", r.g.w5h.partial === false && r.g.w7d.partial === true && r.g.w7d.incomplete === 1, JSON.stringify({ a: r.g.w5h.partial, b: r.g.w7d }));
+  writeFileSync(fileBad7, `${JSON.stringify({ type: "PLANNER_RESPONSE", created_at: "garbage", input_tokens: 5 })}\n`);
+  r = run(NOW + 2620);
+  check("an undated unusable call could be in either window: both partial", r.g.w5h.partial === true && r.g.w7d.partial === true, JSON.stringify(r.g.scanned));
+  rmSync(join(BRAIN, "bad7"), { recursive: true });
+  scan.runGeminiIfDue(NOW + 2630, { force: true });
   g = JSON.parse(readFileSync(STATS, "utf8")).gemini;
+  check("clean again once removed", g.w5h.partial === false && g.w7d.partial === false);
 
   const computedAt = g.computed_at;
   scan.runGeminiIfDue(NOW + 3000);
@@ -240,6 +411,33 @@ try {
   scan.runGeminiIfDue(NOW + 5000, { force: true });
   g = JSON.parse(readFileSync(STATS, "utf8")).gemini;
   check("bad cap: no estimate (no default fallback) and the error is surfaced", g.est_5h.status === "uncalibrated" && g.est_7d.status === "uncalibrated" && /cap_5h_tokens/.test(g.last_error ?? ""), g.last_error);
+
+  // Reset anchors end to end. 5h resets at now+30min -> window [now-4.5h, now+30m);
+  // 7d resets at now+3.5d -> window [now-3.5d, now+3.5d), half elapsed.
+  console.log("reset anchors (scanner)");
+  writeFileSync(CONFIG, JSON.stringify({ gemini: { cap_7d_tokens: 8830, reset_5h_at: iso(NOW + 30 * 60 * 1000), reset_7d_at: iso(NOW + 3.5 * 24 * H) } }));
+  r = run(NOW + 5100);
+  check(
+    "anchored 5h: window_start / resets_at from the anchor, sums the calls in it",
+    r.g.w5h.mode === "anchored" && r.g.w5h.window_start === new Date(NOW - 4.5 * H).toISOString() && r.g.w5h.resets_at === new Date(NOW + 30 * 60 * 1000).toISOString() && r.g.w5h.non_cache_tokens === 1115 && r.g.w5h.turns === 2,
+    JSON.stringify(r.g.w5h)
+  );
+  check("anchored 7d: a + e in [now-3.5d, now], 4415 of 8830 = 50%", r.g.w7d.mode === "anchored" && r.g.w7d.non_cache_tokens === 4415 && r.g.est_7d.pct === 50 && r.g.est_7d.source === "calibrated_est", JSON.stringify(r.g.est_7d));
+  check("pace_7d: 50% at half-time projects ~100%", r.g.pace_7d?.status === "ok" && r.g.pace_7d.projected_pct === 100 && r.g.pace_7d.limit_at === null, JSON.stringify(r.g.pace_7d));
+  check("anchors echoed in the block for audit", r.g.reset_anchors?.reset_5h_at === iso(NOW + 30 * 60 * 1000), JSON.stringify(r.g.reset_anchors));
+  r = run(NOW + 31 * 60 * 1000);
+  check(
+    "past the 5h reset: window rolls forward and usage restarts at 0",
+    r.g.w5h.turns === 0 && r.g.w5h.non_cache_tokens === 0 && r.g.est_5h.pct === 0 && r.g.w5h.resets_at === new Date(NOW + 5.5 * H).toISOString() && r.g.w7d.non_cache_tokens === 4415,
+    JSON.stringify(r.g.w5h)
+  );
+  writeFileSync(CONFIG, JSON.stringify({ gemini: { reset_7d_at: "2026-12-09T00:00:00" } }));
+  r = run(NOW + 5300);
+  check(
+    "anchor without a timezone: config error, no cap applied, windows rolling, no pace",
+    /reset_7d_at/.test(r.g.last_error ?? "") && r.g.est_5h.status === "uncalibrated" && r.g.est_7d.status === "uncalibrated" && r.g.w7d.mode === "rolling" && r.g.pace_7d === null,
+    JSON.stringify({ e: r.g.last_error, m: r.g.w7d.mode, p: r.g.pace_7d })
+  );
   rmSync(CONFIG);
 
   // stats.mjs rewriting stats.json must not drop the gemini block.
@@ -269,6 +467,11 @@ try {
   check("fill drawn only with an estimate, as .cw-fill data-provider=gemini", /\{hasEst && \(\s*<div\s+className="cw-fill"\s+data-provider="gemini"/.test(comp));
   check("EST chip on every Gemini row", /<span className="cw-gem-label">\{row\.label\}<\/span>\s*<span className="cw-gem-chip">est<\/span>/.test(comp));
   check("row value is tokens then est % through the shared ValueGroup", /<ValueGroup tok=\{tok\} pct=\{hasEst \? est\.pct : null\} \/>/.test(comp));
+  check("resets in shown only for an anchored window, with Claude's reset style", comp.includes('const reset = w?.mode === "anchored" ? fmtReset(w.resets_at) : null;') && /\{reset && <span className="cw-metric-reset">\{reset\}<\/span>\}\s*<ValueGroup/.test(comp));
+  check("pace line rendered under the track, est wording", /<div className="cw-track">[\s\S]*<\/div>\s*<PaceLine pace=\{pace\} est \/>\s*<\/div>/.test(comp));
+  check("only the 7d row carries a pace key", /key: "w5h", est: "est_5h", pace: null/.test(src) && /key: "w7d", est: "est_7d", pace: "pace_7d"/.test(src));
+  const paceSrc = src.slice(src.indexOf("function PaceLine"), src.indexOf("const STATS_STALE_MINUTES"));
+  check("est pace never claims a real limit was reached", /est \? "At or over the est\. cap" : "Weekly limit reached"/.test(paceSrc));
   const vg = src.slice(src.indexOf("function ValueGroup"), src.indexOf("const CLAUDE_LABELS"));
   check("ValueGroup: tokens before the %, null % is a dash not 0%", vg.indexOf('className="cw-tok"') > 0 && vg.indexOf('className="cw-tok"') < vg.indexOf('className="cw-metric-pct"') && /typeof pct === "number" \? `\$\{pct\}%` : "—"/.test(vg));
   check("tooltip distinguishes default vs configured cap", src.includes('est.source === "calibrated_est"') && src.includes("default reference cap"));
@@ -292,6 +495,14 @@ try {
   check("CSS declarations sum to a 24px row and a 66px section", rowPx === 24 && sectionPx === 66, `row ${rowPx}, section ${sectionPx}`);
   const heightNote = cssBody.match(/section\s+is exactly (\d+)px/);
   check("stylesheet height note agrees with the CSS sum", Number(heightNote?.[1]) === sectionPx, heightNote?.[0]);
+  // The anchored 7d pace line: .cw-pace's margin-top + the pinned 13px line.
+  const gemPace = rule(".cw-gem .cw-pace");
+  const pacePx = px(rule(".cw-pace"), /margin-top:\s*(\d+)px/) + px(gemPace, /[^-]height:\s*(\d+)px/);
+  check("Gemini pace line pinned: height = line-height, no wrap", /line-height:\s*13px/.test(gemPace) && /white-space:\s*nowrap/.test(gemPace) && /overflow:\s*hidden/.test(gemPace), gemPace);
+  check("pace line adds exactly 17px (4 margin + 13 line)", pacePx === 17, `${pacePx}`);
+  const paceNote = cssBody.match(/pace line of exactly (\d+)px/);
+  const anchoredNote = cssBody.match(/anchored section is (\d+)px/);
+  check("stylesheet notes 17px pace / 83px anchored section", Number(paceNote?.[1]) === pacePx && Number(anchoredNote?.[1]) === sectionPx + pacePx, `${paceNote?.[0]} | ${anchoredNote?.[0]}`);
 
   // Layout: all four bars in one stack, stats strip under them, % column aligned.
   const metricsAt = src.indexOf('<div className="cw-metrics">');

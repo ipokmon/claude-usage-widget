@@ -122,3 +122,39 @@ build session could not execute node (see D8), so none is ticked yet.
 - [x] D6: streak / top tool / peak hour combine Claude + fresh Gemini activity; `providers` records which; streak `capped` also when the run stops on a day Gemini did not scan; Claude tokens never mix providers.
 - [x] D7: Gemini section 66px (9 stack gap + 24 + 9 + 24); card 373.5px -> 367.5px; server-monitor `top` 378.5px -> 372.5px.
 - [x] D8: all 7 `tools/check-*.mjs` pass.
+
+### Gemini reset windows, 7d pace, scanner performance (2026-12-01)
+
+**Problem.** Gemini rows were rolling-only, so they could not show when a
+window resets or project a pace like Claude 7d. Both scanners re-read and
+re-parsed a whole multi-MB live transcript every time it grew.
+
+**Assumptions.** (1) A reset anchor is the user's assertion of one moment the
+window resets; the limit then resets every exact 5h / 7d after it. If Google's
+5h window actually starts at the first call after a gap, a fixed anchor drifts
+after any idle period (documented in README; not detectable locally).
+(2) Rolling windows have no reset, so they show no `resets in` and no pace
+(`pace_7d: null`), never a guessed one. (3) Transcripts are append-only in
+normal operation; anything else (new inode, shrink, same-size rewrite, changed
+seam bytes) falls back to a full parse.
+
+- [x] R1: `advanceWindow(anchorIso, periodMs, nowMs)` returns the window `[window_start, resets_at)` holding now, anchor + k x period in exact ms (forward or back); null for an anchor without a timezone, unparseable, or a non-positive / fractional period.
+- [x] R2: `config.gemini.reset_5h_at` / `reset_7d_at` (ISO with tz) make that window anchored: sums `[window_start, now]`, exposes `mode`, `window_start`, `resets_at`; past `resets_at` the window rolls forward and its total restarts from the new window's calls (0 until one). Unset keeps the rolling window unchanged. A bad anchor is a config error: no cap applied, both windows rolling, `last_error` names the key.
+- [x] R3: `pace_7d` = `paceFor({ pct: est_7d.pct, windowStart: w7d.window_start, resetsAt: w7d.resets_at, now })` when 7d is anchored, else null; no estimate gives `unknown`.
+- [x] R4: widget shows `resets in …` (Claude's `.cw-metric-reset`) on an anchored Gemini row, and a `PaceLine` under Gemini 7d whenever `pace_7d` is non-null, worded as est (`At or over the est. cap`, never `Weekly limit reached`).
+- [x] R5: the Gemini pace line is pinned to 13px (`.cw-gem .cw-pace`), adding exactly 17px (4 margin + 13); section 66px rolling, 83px with `reset_7d_at`; card 367.5px -> 384.5px; server-monitor `top` 372.5px -> 389.5px when the 7d anchor is set.
+- [x] P1: both scanners tail appended bytes (`poller/jsonl-tail.mjs`): same inode and larger with a matching 64-byte seam -> read only `[offset - seam, size)`; the unterminated last line is parsed as a separate `tail` and re-read on the next append, so it is never counted twice. Tailed result equals a full parse (asserted, including dedupe, max-per-field usage, bad lines, a UTF-8 char split across appends).
+- [x] P2: new inode (rotation), shrink (truncation), same-size rewrite, or seam mismatch (rewritten in place, grew) -> full re-parse (asserted).
+- [x] P3: a scan that read nothing and pruned nothing does not rewrite `stats-index.json` / `gemini-index.json` (asserted by mtime). Index versions bumped (v3) so the first run after upgrade rebuilds once.
+- [x] A1: a Gemini call with unusable counts flags only the windows it falls in (`incompleteAt`); an undated one flags both. Previously any such call in the 15-day scan flagged both windows partial.
+- [x] A2: `stats.mjs` temp file is pid-unique (a manual run overlapping a launchd tick could collide), and the oldest-mtime scan no longer spreads one argument per transcript into `Math.min`.
+- [x] R6: `check-gemini-stats.mjs` / `check-stats.mjs` assert R1-R5, P1-P3, A1; all 7 `tools/check-*.mjs` pass.
+
+**Audit notes (no change needed).** Index JSON is already compact
+(`JSON.stringify` without indent). Claude token dedupe (per-id, per-field max,
+synthetic skipped) is correct and now also holds across a tail seam. `poll.mjs`
+does no avoidable work: both stat scans are gated before any I/O beyond one
+small `stats.json` read each; the widget only `cat`s two small files and
+`pmset` every 30s. `listTranscripts` must still `stat` every Claude transcript
+(no age cutoff is possible: the streak needs all history); `readdir` +
+`withFileTypes` already avoids a second stat for directories.

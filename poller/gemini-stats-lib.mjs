@@ -1,5 +1,6 @@
-// Pure functions behind the Gemini token rows: transcript parsing, rolling
-// window totals, and the optional calibrated estimate. No I/O and no clock
+// Pure functions behind the Gemini token rows: transcript parsing, rolling or
+// anchored (fixed reset schedule) window totals, the estimate against a cap,
+// and the 7d pace. No I/O and no clock
 // reads - `now` is always passed in - so tools/check-gemini-stats.mjs can pin
 // every boundary.
 //
@@ -12,7 +13,7 @@
 // Null-vs-zero: an entry with a missing or malformed count is skipped and
 // counted in `incomplete`, never summed as 0.
 
-import { recentDateKeys, localDateKey, TOP_TOOL_WINDOW_DAYS, PEAK_HOUR_WINDOW_DAYS } from "./stats-lib.mjs";
+import { recentDateKeys, localDateKey, paceFor, TOP_TOOL_WINDOW_DAYS, PEAK_HOUR_WINDOW_DAYS } from "./stats-lib.mjs";
 
 const HOUR_MS = 3600 * 1000;
 
@@ -49,13 +50,19 @@ const isCount = (n) => typeof n === "number" && Number.isInteger(n) && n >= 0;
  * when its token counts are unusable), and `tools`, one [ts, name] per entry
  * of its `tool_calls` array.
  *
+ * `incomplete` counts every call whose counts are unusable; `incompleteAt`
+ * holds the timestamps of the dated ones, so a window is flagged partial only
+ * when an unusable call actually falls inside it. An undated one
+ * (incomplete - incompleteAt.length) could be anywhere, so it flags both.
+ *
  * @param {string} text
- * @returns {{ entries: number[][], replies: number[], tools: Array<[number, string]>, badLines: number, incomplete: number }}
+ * @returns {{ entries: number[][], replies: number[], tools: Array<[number, string]>, badLines: number, incomplete: number, incompleteAt: number[] }}
  */
 export function parseGeminiTranscript(text) {
   const entries = [];
   const replies = [];
   const tools = [];
+  const incompleteAt = [];
   let badLines = 0;
   let incomplete = 0;
   for (const line of text.split("\n")) {
@@ -78,12 +85,31 @@ export function parseGeminiTranscript(text) {
     const { input_tokens: inp, cache_read_tokens: cr, output_tokens: out } = e;
     if (Number.isNaN(ts) || !isCount(inp) || !isCount(cr) || !isCount(out)) {
       incomplete += 1;
+      if (!Number.isNaN(ts)) incompleteAt.push(ts);
       continue;
     }
     entries.push([ts, inp, cr, out]);
   }
-  return { entries, replies, tools, badLines, incomplete };
+  return { entries, replies, tools, badLines, incomplete, incompleteAt };
 }
+
+/**
+ * Two parses of consecutive pieces of one file -> the parse of both. Every
+ * field is a list or a count, so concatenation and addition make this equal a
+ * full parse (poller/jsonl-tail.mjs relies on that).
+ */
+export function mergeGeminiParts(a, b) {
+  return {
+    entries: [...a.entries, ...b.entries],
+    replies: [...a.replies, ...b.replies],
+    tools: [...a.tools, ...b.tools],
+    badLines: a.badLines + b.badLines,
+    incomplete: a.incomplete + b.incomplete,
+    incompleteAt: [...(a.incompleteAt ?? []), ...(b.incompleteAt ?? [])],
+  };
+}
+
+export const GEMINI_CODEC = Object.freeze({ parse: parseGeminiTranscript, merge: mergeGeminiParts });
 
 /**
  * Gemini's share of the combined stats, pre-windowed on the same local
@@ -129,30 +155,23 @@ export function activityFor(replies, tools, now) {
   };
 }
 
-/**
- * Exact totals over the rolling window (now - windowMs, now]. Entries stamped
- * after `now` (clock skew) are excluded rather than counted early.
- *
- * `oldest_at` is the earliest call still inside the window: the next moment the
- * total drops is oldest_at + windowMs.
- *
- * @param {number[][]} entries  [ts, input, cache_read, output]
- */
-export function windowTotals(entries, now, windowMs) {
+/** Sums of the entries `inWindow` accepts, plus how many unusable calls it holds. */
+function sumEntries(entries, incompleteAt, inWindow) {
   let input = 0;
   let cacheRead = 0;
   let output = 0;
   let turns = 0;
   let oldest = null;
-  const from = now - windowMs;
   for (const [ts, inp, cr, out] of entries) {
-    if (ts <= from || ts > now) continue;
+    if (!inWindow(ts)) continue;
     input += inp;
     cacheRead += cr;
     output += out;
     turns += 1;
     if (oldest === null || ts < oldest) oldest = ts;
   }
+  let incomplete = 0;
+  for (const ts of incompleteAt ?? []) if (inWindow(ts)) incomplete += 1;
   return {
     input_tokens: input,
     cache_read_tokens: cacheRead,
@@ -160,10 +179,133 @@ export function windowTotals(entries, now, windowMs) {
     total_tokens: input + cacheRead + output,
     non_cache_tokens: input + output,
     turns,
-    oldest_at: oldest === null ? null : new Date(oldest).toISOString(),
+    incomplete,
+    oldest,
+  };
+}
+
+const isoOrNull = (ms) => (ms === null ? null : new Date(ms).toISOString());
+
+/**
+ * Exact totals over the rolling window (now - windowMs, now]. Entries stamped
+ * after `now` (clock skew) are excluded rather than counted early.
+ *
+ * `oldest_at` is the earliest call still inside the window: the next moment the
+ * total drops is oldest_at + windowMs. `incomplete` counts the dated calls in
+ * the window whose token counts were unusable.
+ *
+ * @param {number[][]} entries  [ts, input, cache_read, output]
+ * @param {number[]} [incompleteAt]  timestamps of dated calls with unusable counts
+ */
+export function windowTotals(entries, now, windowMs, incompleteAt = []) {
+  const from = now - windowMs;
+  const { oldest, ...sums } = sumEntries(entries, incompleteAt, (ts) => ts > from && ts <= now);
+  return {
+    mode: "rolling",
+    ...sums,
+    oldest_at: isoOrNull(oldest),
     rolloff_at: oldest === null ? null : new Date(oldest + windowMs).toISOString(),
     window_ms: windowMs,
   };
+}
+
+/**
+ * A reset anchor: ISO 8601 with an explicit timezone (Z or +hh:mm). A string
+ * without one would be read as local time by Date.parse, silently shifting the
+ * window by the UTC offset, so it is rejected (NaN) instead.
+ */
+const ANCHOR_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,3})?)?(Z|[+-]\d{2}:\d{2})$/;
+export function parseAnchor(s) {
+  return typeof s === "string" && ANCHOR_RE.test(s) ? Date.parse(s) : NaN;
+}
+
+/**
+ * The fixed window containing `nowMs`, for a limit that resets every
+ * `periodMs` on a known schedule: the anchor plus a whole number of periods.
+ * Steps in exact milliseconds (never calendar days, so DST cannot stretch a
+ * week), forward from an anchor in the past and backward from one in the
+ * future. The window is [window_start, resets_at); at exactly resets_at the
+ * next window has begun.
+ *
+ * @param {string} anchorIso  any moment the limit resets
+ * @param {number} periodMs   WINDOW_5H_MS or WINDOW_7D_MS
+ * @param {number} nowMs
+ * @returns {{ start_ms: number, end_ms: number, window_start: string, resets_at: string } | null}
+ *   null for an unusable anchor or period: no window, never a guessed one
+ */
+export function advanceWindow(anchorIso, periodMs, nowMs) {
+  const anchor = parseAnchor(anchorIso);
+  if (Number.isNaN(anchor) || !Number.isInteger(periodMs) || periodMs <= 0 || !Number.isFinite(nowMs)) return null;
+  const endMs = anchor + (Math.floor((nowMs - anchor) / periodMs) + 1) * periodMs;
+  const startMs = endMs - periodMs;
+  return {
+    start_ms: startMs,
+    end_ms: endMs,
+    window_start: new Date(startMs).toISOString(),
+    resets_at: new Date(endMs).toISOString(),
+  };
+}
+
+/**
+ * Exact totals for the current fixed window [window_start, resets_at), as
+ * far as now: entries in [window_start, now]. Once now passes resets_at,
+ * advanceWindow has already moved to the next window, so the total starts
+ * again from that window's own calls (zero until there is one). `rolloff_at`
+ * is null: in a fixed window nothing rolls off, it all resets at resets_at.
+ *
+ * @returns {object|null} null when the anchor is unusable
+ */
+export function anchoredTotals(entries, now, periodMs, anchorIso, incompleteAt = []) {
+  const win = advanceWindow(anchorIso, periodMs, now);
+  if (!win) return null;
+  const { oldest, ...sums } = sumEntries(entries, incompleteAt, (ts) => ts >= win.start_ms && ts <= now);
+  return {
+    mode: "anchored",
+    ...sums,
+    oldest_at: isoOrNull(oldest),
+    rolloff_at: null,
+    window_start: win.window_start,
+    resets_at: win.resets_at,
+    window_ms: periodMs,
+  };
+}
+
+/** Anchored when an anchor is configured, else the rolling window. */
+export function geminiWindow(entries, now, periodMs, anchorIso, incompleteAt = []) {
+  if (anchorIso) {
+    const w = anchoredTotals(entries, now, periodMs, anchorIso, incompleteAt);
+    if (w) return w;
+  }
+  return windowTotals(entries, now, periodMs, incompleteAt);
+}
+
+export const RESET_KEYS = ["reset_5h_at", "reset_7d_at"];
+
+/**
+ * Optional reset anchors from config.json's `gemini` block. Unset (absent,
+ * null or "") keeps that window rolling. Set but unparseable is an error, not
+ * a fallback: the caller then applies no cap at all, like a malformed cap.
+ *
+ * @returns {{ anchors: { reset_5h_at: string|null, reset_7d_at: string|null }, error: string|null }}
+ */
+export function readResetAnchors(cfg) {
+  const none = { reset_5h_at: null, reset_7d_at: null };
+  const g = cfg?.gemini;
+  // A non-object gemini block is readCalibration's error to report.
+  if (g === undefined || g === null || typeof g !== "object" || Array.isArray(g)) return { anchors: none, error: null };
+  const anchors = { ...none };
+  for (const key of RESET_KEYS) {
+    const v = g[key];
+    if (v === undefined || v === null || v === "") continue;
+    if (Number.isNaN(parseAnchor(v))) {
+      return {
+        anchors: none,
+        error: `config gemini.${key} must be an ISO 8601 timestamp with a timezone, e.g. 2026-12-02T05:34:00Z`,
+      };
+    }
+    anchors[key] = v;
+  }
+  return { anchors, error: null };
 }
 
 /**
@@ -242,4 +384,20 @@ export function estimateFor(totals, capInfo) {
   const used = totals[basis];
   if (!isCount(used)) return { status: "uncalibrated" };
   return { status: "ok", pct: Math.round((used / cap) * 100), used, cap, basis, source };
+}
+
+/**
+ * Pace for the Gemini 7d row: Claude's paceFor over the estimated % and the
+ * anchored window's own bounds. Null for a rolling window, which never resets
+ * and so has no "by reset" to project to; the widget then draws no pace line.
+ * No estimate (config error) passes pct null, which paceFor calls "unknown".
+ */
+export function geminiPace(w, est, now) {
+  if (w?.mode !== "anchored") return null;
+  return paceFor({
+    pct: est?.status === "ok" ? est.pct : null,
+    windowStart: w.window_start,
+    resetsAt: w.resets_at,
+    now,
+  });
 }

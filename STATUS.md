@@ -11,9 +11,8 @@
 - Gemini token rows (2026-12-01, branch `worktree-gemini-tokens`, not yet merged): exact 5h/7d token sums from local Antigravity transcripts, EST % only against user-set caps (superseded by Gemini bars below: default caps, always a bar). Verified by `check-gemini-stats.mjs` on fixtures; NOT yet run against real transcripts or seen in the Übersicht mirror (session had no approval for either).
 
 ## In progress
-- Gemini bars (2026-12-01, branch `worktree-gemini-bars`): both Gemini rows always render as Claude-geometry bars in cool blue, against default reference caps (10M / 50M non-cache tokens, `default_est`) unless config caps are set (`calibrated_est`). Section is 72px in every visible state; server-monitor must move `top: 306.5px` -> `378.5px`. Verified by all 7 checkers; NOT yet seen in the Übersicht mirror.
-
-- Design & stats alignment (2026-12-01, branch `worktree-design-align`): title `AI Usage`; `Claude 5h` / `Claude 7d` labels; all four bars in one stack with the stats strip under them; tokens + right-aligned % column on every bar; Claude Code rolling 5h/7d tokens (`claude_tokens`); streak / top tool / peak hour combine Claude + Gemini (`gemini.activity`, Gemini tool names grouped under Claude's). Card 373.5px -> 367.5px (computed from CSS, not measured); server-monitor `top` 378.5px -> 372.5px. **Checkers NOT run**: the build session had no `node` on PATH and no approval surface; SPEC D1-D8 unticked until they run green.
+- Gemini reset windows + 7d pace + scanner tailing (2026-12-01, branch `worktree-gemini-reset-perf`, SPEC R1-R6 / P1-P3 / A1-A2): optional `gemini.reset_5h_at` / `reset_7d_at` anchors give fixed windows that roll over by themselves (`advanceWindow`), `resets in` on the Gemini rows, `pace_7d` + pace line under Gemini 7d (+17px: section 83px, card 384.5px, server-monitor `top` 372.5 -> 389.5px, only once `reset_7d_at` is set). Both scanners tail appended bytes instead of re-parsing; no-op scans skip the index rewrite; Gemini `partial` now per window. Verified by all 7 checkers on fixtures; NOT run against real transcripts or seen in the mirror (session had no approval surface for the real cache dir).
+- Earlier 2026-12-01 work (Gemini bars, design alignment D1-D8) is merged to main (PR #11, #12).
 
 ## Known issues
 | Sev | Issue | Since |
@@ -27,11 +26,12 @@
 - none
 
 ## Next 3 actions
-1. Design alignment: run all 7 `tools/check-*.mjs` in `worktree-design-align`, fix anything red, tick SPEC D1-D8; then `node poller/gemini-stats.mjs && node poller/stats.mjs` on real transcripts, view in the mirror (measure card height), and shift `infra/server-monitor` to `top: 372.5px`.
+1. After merging `worktree-gemini-reset-perf`: `node poller/stats.mjs && node poller/gemini-stats.mjs` on real transcripts (first run rebuilds both v3 indexes once), then time a second run to confirm it tails; set `gemini.reset_5h_at` / `reset_7d_at` if Ivan knows Gemini's reset times; view in the mirror and measure the card (384.5px expected with the 7d anchor), then shift `infra/server-monitor` to `top: 389.5px`.
 2. Confirm animations resume within 30s of plugging in (AC path not exercised live; machine was on battery).
 3. Glance at the tool bubble on the real desktop in daytime (verified only in mirror clones; hidden at night).
 
 ## Session log (newest first, 1-2 lines each)
+- 2026-12-01: Gemini reset anchors (`advanceWindow`, `anchoredTotals`, `readResetAnchors`), `pace_7d` + widget reset/pace, incremental JSONL tailing for both scanners (`poller/jsonl-tail.mjs`, index v3), no-op index writes skipped, per-window Gemini `partial`. All 7 checkers green on fixtures.
 - 2026-12-01: design & stats alignment (SPEC D1-D8): AI Usage title, unified bar stack + % column, Claude Code tokens, combined Claude + Gemini stats. Built and QA-reviewed by reading only; checkers could not be executed in-session.
 - 2026-12-01: Gemini bars: default reference caps (`capFor`, `DEFAULT_CAPS`), rows reuse `.cw-track`/`.cw-fill` with `--gemini` blue, EST chip always, fixed 72px section. SPEC B1-B7.
 - 2026-12-01: Gemini token rows from local Antigravity transcripts (no network, no Google creds): `poller/gemini-stats{,-lib}.mjs`, stats.json `gemini`, widget rows, `tools/check-gemini-stats.mjs` (58 checks). Built on branch; QA and live view pending.

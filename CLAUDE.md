@@ -448,6 +448,10 @@ Things that will bite:
   at night (the sleep sprite's "z" owns that corner) and when stats are stale. Two icons
   were redrawn after viewing at 8x: an open book read as eyes, ruled page
   lines spelled "B". `check-stats.mjs` asserts the mapping and art agree.
+- **Both scanners tail appended bytes** (`poller/jsonl-tail.mjs`): a codec's
+  `merge(parse(a), parse(b))` must equal `parse(a + b)`, and the unterminated
+  last line stays a separate `tail` (merging it would count it twice). A
+  rolling Gemini window has no reset: no `resets in`, no pace.
 - `check-poll-cadence.mjs` sets `CLAUDE_PROJECTS_DIR` to an empty temp dir,
   because poll.mjs runs the stats scan too. Keep it that way, or the check reads
   your real transcripts.

@@ -9,11 +9,13 @@
   "orgId": "",
 
   "_poll_help": "Adaptive cadence. 'minSeconds' is both the floor between fetches AND the launchd StartInterval that tools/install-launchd.sh writes into the plist - re-run that script after changing it. 'maxSeconds' is the ceiling the gap grows to while the numbers are not moving. poll.mjs fetches at minSeconds while usage is changing, doubles toward maxSeconds while it is not, and always fetches when a limit window has reset. The endpoint sends no ETag or Cache-Control, so there is no cheaper check than a full request - this is the only way to be fresher without being noisier.",
-  "_gemini_help": "Optional. Caps for the Gemini rows' estimated %, in tokens of 'token_basis' (non_cache_tokens = input + output, the default; or total_tokens, input_tokens, output_tokens, cache_read_tokens). These are YOUR calibration, not Google's quota; leave both null and the rows show token and turn counts only.",
+  "_gemini_help": "Optional. Caps for the Gemini rows' estimated %, in tokens of 'token_basis' (non_cache_tokens = input + output, the default; or total_tokens, input_tokens, output_tokens, cache_read_tokens). These are YOUR calibration, not Google's quota; leave both null and the rows use the default reference caps (10M / 50M non-cache tokens). 'reset_5h_at' / 'reset_7d_at' are optional: any one moment that window resets, ISO 8601 WITH a timezone (e.g. '2026-12-02T05:34:00Z' or '2026-12-02T13:34:00+08:00'). Set one and that row sums only the current fixed window, stepped forward in exact 5h / 7d periods so it rolls over by itself, and shows 'resets in'; the 7d row also gets a pace line. Leave null for rolling windows. A timestamp without a timezone is rejected as a config error.",
   "gemini": {
     "cap_5h_tokens": null,
     "cap_7d_tokens": null,
-    "token_basis": "non_cache_tokens"
+    "token_basis": "non_cache_tokens",
+    "reset_5h_at": null,
+    "reset_7d_at": null
   },
 
   "poll": {

@@ -60,7 +60,13 @@ Claude-only. `stats.json` `providers` records which, and the tooltips follow.
 only**, not claude.ai chats, other machines or cloud sessions. `poller/stats.mjs`
 scans them (symlinked folders skipped, so the post-move `-Desktop-` links do not
 double-count), caching each file's replies and tool calls in
-`cache/stats-index.json` so a run only re-reads changed files. `poll.mjs` calls
+`cache/stats-index.json` (keyed by path, inode, mtime and size). An unchanged
+file is not read at all, and a file that has only grown is **tailed**: just
+the bytes appended since the last scan are read and parsed, so a live
+multi-MB session costs kilobytes per scan. A different inode, a shrink, a
+same-size rewrite, or a changed 64-byte seam before the last read point forces
+a full re-parse instead. The tailed result is asserted equal to a full parse,
+dedupe and bad-line counts included (`poller/jsonl-tail.mjs`). `poll.mjs` calls
 it at most every 10 minutes; `node poller/stats.mjs` forces a run. The formulas
 live in `poller/stats-lib.mjs` and are checked by `node tools/check-stats.mjs`.
 The rabbit also thinks about the top tool (same 7-day window): a small thought bubble drifts in
@@ -90,7 +96,8 @@ no Google credentials.
 | shown tokens | `non_cache_tokens` = input + output (cache reads excluded) |
 | `total_tokens` | input + cache_read + output (tooltip and `stats.json`) |
 | turns (`t`) | PLANNER_RESPONSE lines in the window |
-| window | `(now − 5h, now]` and `(now − 7d, now]`; the tooltip says when the oldest turn rolls off |
+| window | rolling `(now − 5h, now]` and `(now − 7d, now]` by default (the tooltip says when the oldest turn rolls off); with a reset anchor set, the fixed `[window_start, resets_at)` instead (below) |
+| `partial` | a transcript is unreadable, a call with unusable counts falls **inside this window**, or an undated one exists (it could be in either) |
 
 Both rows are full bars with the Claude rows' geometry (5px `.cw-track` /
 `.cw-fill`), filled cool blue (`--gemini`: `#4B8BF5` light, `#5B9BF8` dark)
@@ -115,12 +122,36 @@ malformed `gemini` block applies **no** cap at all: the rows show
 `142k  —` over an empty track and the error is in the tooltip, so a typo
 never draws a bar against a cap you did not mean.
 
+**Reset windows (optional).** If you know when a Gemini limit resets, give one
+reset moment per window, ISO 8601 **with a timezone** (`Z` or `+hh:mm`):
+
+```json
+"gemini": { "reset_5h_at": "2026-12-02T05:34:00Z", "reset_7d_at": "2026-12-09T00:00:00Z" }
+```
+
+`advanceWindow()` steps the anchor by exact 5h (18,000,000 ms) or 7d
+(604,800,000 ms) periods, forward or back, to the window holding now, so the
+anchor never needs updating and the window rolls over by itself: once
+`resets_at` passes, the next window starts and its total restarts at 0. The
+row then sums only `[window_start, now]`, shows `resets in …` like the Claude
+rows, and the 7d row gets a pace line from Claude's `paceFor` (est % over the
+elapsed fraction of the window; `pace_7d` in `stats.json`). A rolling window
+never resets, so it shows no reset and no pace. An anchor without a timezone,
+or unparseable, is a config error handled like a bad cap: no cap applied,
+windows stay rolling, error in the tooltip. **The anchors are your assertion,
+not a Google reading:** stepping assumes back-to-back fixed periods, so if
+Google's 5h window actually starts at your first call after a gap, a fixed 5h
+anchor will drift from it after any idle period and needs re-setting.
+
 `poller/gemini-stats.mjs` runs from `poll.mjs` at most every 2 minutes, in its
 own try/catch, and merges a `gemini` block into `cache/stats.json`, including
 an `activity` sub-block (active dates over 14 local dates, raw tool-call counts
 over 7, turns per local hour over 14) for the combined stats. Files with an
-mtime older than 15 days (14 local dates plus a DST margin) are never opened; the rest are cached by mtime and
-size in `cache/gemini-index.json`, so a normal run reads only the live session.
+mtime older than 15 days (14 local dates plus a DST margin) are never opened;
+the rest are cached by inode, mtime and size in `cache/gemini-index.json` and
+the live session is tailed the same way as Claude's (above), so a normal run
+reads only the bytes appended since the last one. A run where nothing changed
+does not rewrite the index.
 Symlinked session dirs or transcripts are skipped. The section is hidden when
 the brain dir does not exist, and dims when the scan is over 10 minutes old.
 `CLAUDE_USAGE_GEMINI_BRAIN` overrides the dir (tests only). Checked by
@@ -136,6 +167,12 @@ sat under the stats strip behind its own rule (8 margin + 1 rule + 6 pad); the
 under it, e.g. `infra/server-monitor/widget/server-monitor.jsx`, moves from
 `top: 378.5px` to `top: 372.5px`. The token counts sit inside the existing
 12.5px line box, so they add no height.
+
+With `reset_7d_at` set, the Gemini 7d pace line adds exactly **17px** (4px
+`.cw-pace` margin-top + a line pinned to 13px by `.cw-gem .cw-pace`), so the
+section is **83px**, the card ends at **384.5px**, and server-monitor moves
+from `top: 372.5px` to `top: 389.5px`. `reset_5h_at` alone adds nothing: the
+`resets in` text sits inside the row's fixed 15px line.
 
 ## Why Übersicht and not a native widget
 
@@ -663,9 +700,10 @@ tools/check-cat-rules.mjs  asserts the cat's movement rules against the CSS
 tools/check-sprite-coverage.mjs  asserts exactly one sprite is visible at all times
 tools/check-seasons.mjs    asserts each month's decoration is wired up in all four places
 tools/check-poll-cadence.mjs  asserts the poller's backoff, stale and held rules
-tools/check-gemini-stats.mjs  asserts Gemini windows, incremental scan, default/user caps, widget bars
+tools/check-gemini-stats.mjs  asserts Gemini windows, reset anchors, pace, tailing, caps, widget bars
 poller/gemini-stats.mjs    Antigravity transcript scanner -> stats.json `gemini`
-poller/gemini-stats-lib.mjs  pure window / calibration functions
+poller/gemini-stats-lib.mjs  pure window / anchor / calibration / pace functions
+poller/jsonl-tail.mjs      incremental JSONL reader shared by both transcript scanners
 tools/install-launchd.sh   generates + loads the poll job for THIS checkout
 sprite/*.png               rabbit source sheets, one per state (2x2 poses each)
 sprite/cat/sheet.png       cat source sheet (one 4x3 grid, all three states)
