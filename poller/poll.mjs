@@ -189,8 +189,6 @@ async function main() {
     ? settings.min
     : Math.min(Math.max(prev?.poll?.interval_s ?? settings.min, settings.min) * 2, settings.max);
 
-  // No `gemini` key here on purpose: writeCache() carries the manual Gemini
-  // block over from disk at write time (see lib.mjs), on failure writes too.
   writeCache({
     schema: 1,
     source: "scrape",

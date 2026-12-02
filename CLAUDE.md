@@ -104,13 +104,6 @@ no stale flag is set, and a frozen number is pixel-identical to a live one —
 which is exactly what happened while the Fable weekly limit was absent from the
 payload during a plan lapse.
 
-**The `gemini` block is not the scraper's.** It is manual-only (`manual-entry.mjs
---gemini`); `writeCache()` in `lib.mjs` re-reads it from disk at write time so
-neither a poll nor a failure path wipes it, including an entry typed in while a
-fetch was in flight. Never pass `gemini` into a poller `writeCache()` call, and
-never render a missing Gemini number as 0%: absent is the **unsourced** state.
-`node tools/check-gemini.mjs` asserts every write path.
-
 **Secrets.** `config/config.json` holds a live session cookie — a bearer
 credential for the whole account, not just usage data. It is gitignored; verify
 with `git check-ignore -v config/config.json` before committing. It should be

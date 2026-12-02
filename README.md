@@ -171,32 +171,6 @@ isn't configured — which would put a stale dot on numbers you just typed in
 yourself. Manual entry always clears the flag, so with the job unloaded the
 widget stays clean.
 
-## Gemini (manual only)
-
-The card has a second group, **Gemini**, with its own 5-hour and weekly bars
-(cool blue when under 70%; amber and red at 70% and 90%, same as Claude). There
-is no Gemini scraper and the widget makes no request for it: numbers come only
-from manual entry.
-
-```bash
-node poller/manual-entry.mjs --gemini 25 60
-node poller/manual-entry.mjs --gemini 25 60 2026-12-01T18:00:00Z 2026-12-05T00:00:00Z
-#                                   5h% wk%  5h resets_at (or -)  weekly resets_at (or -)
-```
-
-Percentages must be 0-100 (out of range is rejected, not clamped); reset times
-are ISO 8601. The entry lands in a top-level `gemini` block of
-`cache/usage.json` (`{ fetched_at, source: "manual", data: { session, weekly } }`).
-Each path keeps the other's numbers: `poll.mjs` and Claude manual entry carry
-the `gemini` block through, and `--gemini` leaves Claude `data` and poll state
-alone.
-
-- No `gemini` block (or no usable percentage): the section shows an
-  **unsourced** chip and the command to fix it. No percentages are drawn.
-- The subhead shows how long ago you entered the numbers (`manual · 2h ago`).
-- A window whose reset time has passed is drawn hatched with an **expired**
-  chip: the number describes a window that is over.
-
 ## Refresh intervals, and why
 
 | Thing | Interval | Reasoning |
@@ -607,7 +581,6 @@ tools/check-cat-rules.mjs  asserts the cat's movement rules against the CSS
 tools/check-sprite-coverage.mjs  asserts exactly one sprite is visible at all times
 tools/check-seasons.mjs    asserts each month's decoration is wired up in all four places
 tools/check-poll-cadence.mjs  asserts the poller's backoff, stale and held rules
-tools/check-gemini.mjs     asserts Gemini survives every write path + the unsourced state
 tools/install-launchd.sh   generates + loads the poll job for THIS checkout
 sprite/*.png               rabbit source sheets, one per state (2x2 poses each)
 sprite/cat/sheet.png       cat source sheet (one 4x3 grid, all three states)
@@ -616,7 +589,7 @@ sprite/out/cat/            generated cat strips
 sprite/out/props/          generated scenery
 poller/poll.mjs            primary scraper; degrades gracefully, always exits 0
 poller/probe.mjs           dev/repair tool: dump response, suggest field paths
-poller/manual-entry.mjs    fallback + the only Gemini source; self-contained, no network, no shared code
+poller/manual-entry.mjs    fallback; self-contained, no network, no shared code
 poller/lib.mjs             shared helpers for the scraper path only
 config/config.example.json template — copy to config.json (gitignored)
 cache/usage.json           last-known-good data (gitignored)

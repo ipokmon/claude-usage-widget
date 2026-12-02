@@ -1,16 +1,16 @@
 # STATUS: claude-usage-widget
 
 **State:** shipped (live), main at 08b4e09 (battery mode)
-**Last session:** 2026-11-12 | **Last QA:** PASS WITH ISSUES (2026-10-20, issues fixed)
+**Last session:** 2026-12-01 | **Last QA:** PASS WITH ISSUES (2026-10-20, issues fixed)
 
 ## Working (verified)
 - Live scrape, adaptive polling, two bars: 5-hour and weekly (all models). Verified via live poll + Übersicht mirror 2026-10-19.
 - Derived stats (2026-10-19): weekly pace line, streak, top tool (7d), peak hour (14d). Stats match an independent recount by qa-redteam. Rendered in Übersicht mirror.
 - Battery mode (2026-10-20): on battery all animations pause and the card drops its blur. Widget renderer 9.7% CPU -> 0.0-0.1%, measured with `top`; verified in the Übersicht mirror.
-- All seven checkers pass (stats, poll cadence, seasons, sprites, cat rules, power, gemini).
+- All six checkers pass (stats, poll cadence, seasons, sprites, cat rules, power).
 
 ## In progress
-- Gemini 5-hour + weekly bars, manual entry only (`--gemini`), unsourced state when absent. Branch `worktree-gemini-usage`; 7/7 checkers pass; not yet viewed on the desktop (mirror runs the main checkout).
+- none
 
 ## Known issues
 | Sev | Issue | Since |
@@ -24,12 +24,12 @@
 - none
 
 ## Next 3 actions
-1. Confirm animations resume within 30s of plugging in (AC path not exercised live; machine was on battery).
-2. Glance at the tool bubble on the real desktop in daytime (verified only in mirror clones; hidden at night).
-3. Stale local branches (remove-fable-bar, usage-stats, tool-icon) can be pruned; remote ones left in place.
+1. Revisit Gemini 5-hour and weekly usage bars once Google exposes a documented quota endpoint or non-interactive `agy` CLI command (no Google account cookie / undocumented RPC probing).
+2. Confirm animations resume within 30s of plugging in (AC path not exercised live; machine was on battery).
+3. Glance at the tool bubble on the real desktop in daytime (verified only in mirror clones; hidden at night).
 
 ## Session log (newest first, 1-2 lines each)
-- 2026-12-01: Gemini usage (manual only): `--gemini` flag, `gemini` cache block preserved by every write path (re-read at write time in lib `writeCache`), Claude/Gemini subheads, unsourced + expired states. tools/check-gemini.mjs added. GOAL.md drafted.
+- 2026-12-01: Gemini 5h/weekly usage (PR #9, manual-entry + unsourced state) built, merged, and rolled back at CEO request because no documented credential-free endpoint exists yet; revisit once an official endpoint/CLI is available. `CLAUDE.md` updated to allow autonomous PR merge after gate and QA.
 - 2026-11-12: activity map built (PR #8), merged, then rolled back the same day at CEO request (keep it as the lot-map app mod only). Hook removed from ~/.claude/settings.json; code reverted, QA_LOG entry kept.
 - 2026-10-20: battery mode after a laptop battery audit found the widget the largest steady drain. SPEC.md created. tools/check-power.mjs added.
 - 2026-10-19: desktop showed pre-merge widget; Übersicht (up since 21:54) missed the 22:45 checkout. Restarted it; new layout confirmed by screenshot.
