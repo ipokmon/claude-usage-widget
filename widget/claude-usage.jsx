@@ -301,6 +301,156 @@ function levelFor(pct) {
 const METRIC_ORDER = ["session", "weekly"];
 
 // ---------------------------------------------------------------------------
+// Gemini (manual only)
+//
+// There is no Gemini scraper: the numbers come from `manual-entry.mjs --gemini`
+// into a top-level `gemini` block of usage.json that poll.mjs carries through
+// untouched. Absent or unusable data renders as an explicit UNSOURCED row,
+// never as 0%: a zero would read as "plenty left" when the truth is "unknown".
+// ---------------------------------------------------------------------------
+
+const GEMINI_METRICS = [
+  ["session", "5-hour"],
+  ["weekly", "Weekly"],
+];
+
+/** A percentage we are willing to draw, or null. */
+function validPct(v) {
+  return typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 100 ? v : null;
+}
+
+/**
+ * Pure view model for the Gemini section; `now` is passed in.
+ * -> { status: "unsourced" }
+ *  | { status: "ok", source, fetched_at, metrics: [{ key, label, pct, resets_at, expired, pace }] }
+ * A metric whose window has already reset (resets_at <= now) is `expired`:
+ * the typed-in number describes a window that is over, so it is drawn hatched
+ * like a held Claude bar and gets no pace.
+ */
+function geminiViewFor(cache, now) {
+  const g = cache?.gemini;
+  if (!g || typeof g !== "object" || !g.data || typeof g.data !== "object") {
+    return { status: "unsourced" };
+  }
+  const metrics = GEMINI_METRICS.map(([key, label]) => {
+    const m = g.data[key];
+    const pct = validPct(m?.pct);
+    const resetAt = Date.parse(m?.resets_at ?? "");
+    const expired = pct !== null && Number.isFinite(resetAt) && resetAt <= now;
+    return {
+      key,
+      label,
+      pct,
+      resets_at: typeof m?.resets_at === "string" ? m.resets_at : null,
+      expired,
+      pace: expired ? null : (m?.pace ?? null),
+    };
+  });
+  if (metrics.every((m) => m.pct === null)) return { status: "unsourced" };
+  return {
+    status: "ok",
+    source: typeof g.source === "string" ? g.source : null,
+    fetched_at: typeof g.fetched_at === "string" ? g.fetched_at : null,
+    metrics,
+  };
+}
+
+/**
+ * One usage bar. `pct` null draws the row with an unsourced chip and no fill.
+ * `chip` is the small caps marker (held / expired); `provider` picks the ok
+ * colour, while warn and crit stay shared so severity reads the same anywhere.
+ */
+function MetricBar({ label, pct, reset, chip, chipTitle, provider, pace }) {
+  const hatched = Boolean(chip);
+  return (
+    <div className="cw-metric" data-provider={provider}>
+      <div className="cw-metric-top">
+        <span className="cw-metric-label">{label}</span>
+        {chip && (
+          <span className="cw-metric-held" title={chipTitle}>
+            {chip}
+          </span>
+        )}
+        {pct === null && (
+          <span className="cw-metric-held" title="No number entered for this window.">
+            unsourced
+          </span>
+        )}
+        {reset && pct !== null && <span className="cw-metric-reset">{reset}</span>}
+        <span className="cw-metric-pct">{pct === null ? "—" : `${pct}%`}</span>
+      </div>
+      <div className="cw-track">
+        {pct !== null && (
+          <div
+            className="cw-fill"
+            data-provider={provider}
+            data-level={levelFor(pct)}
+            data-held={hatched ? "true" : undefined}
+            style={{ width: `${pct}%` }}
+          />
+        )}
+      </div>
+      <PaceLine pace={pace} held={hatched} />
+    </div>
+  );
+}
+
+/** Small-caps provider label with a colour key matching its ok bars. */
+function ProviderHead({ provider, name, right, rightTitle }) {
+  return (
+    <div className="cw-provider-head" data-provider={provider}>
+      <span className="cw-provider-mark" />
+      <span>{name}</span>
+      {right && (
+        <span className="cw-provider-age" title={rightTitle}>
+          {right}
+        </span>
+      )}
+    </div>
+  );
+}
+
+const GEMINI_ENTRY_HINT = "node poller/manual-entry.mjs --gemini <5h%> <weekly%>";
+
+function GeminiSection({ view }) {
+  if (view.status !== "ok") {
+    return (
+      <div className="cw-provider" data-provider="gemini">
+        <ProviderHead provider="gemini" name="Gemini" />
+        <div className="cw-unsourced" title={`No Gemini numbers in the cache. Enter them with:\n${GEMINI_ENTRY_HINT}`}>
+          <span className="cw-metric-held">unsourced</span>
+          <span>
+            run <code>manual-entry --gemini</code>
+          </span>
+        </div>
+      </div>
+    );
+  }
+  return (
+    <div className="cw-provider" data-provider="gemini">
+      <ProviderHead
+        provider="gemini"
+        name="Gemini"
+        right={`${view.source === "manual" ? "manual" : (view.source ?? "unknown")} · ${fmtAgo(view.fetched_at)}`}
+        rightTitle={`Entered by hand. Update with:\n${GEMINI_ENTRY_HINT}`}
+      />
+      {view.metrics.map((m) => (
+        <MetricBar
+          key={m.key}
+          label={m.label}
+          pct={m.pct}
+          reset={m.expired ? null : fmtReset(m.resets_at)}
+          chip={m.expired ? "expired" : null}
+          chipTitle="This window has reset since the number was entered. Re-enter it."
+          provider="gemini"
+          pace={m.pace}
+        />
+      ))}
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
 // Scenery
 //
 // Hand-authored pixel art from tools/propgen.mjs, drawn at the same scale as
@@ -616,6 +766,8 @@ export const render = ({ output }) => {
         </header>
 
         <div className="cw-metrics">
+          <div className="cw-provider" data-provider="claude">
+            <ProviderHead provider="claude" name="Claude" />
           {!hasData && (
             <div className="cw-empty">
               {parseError
@@ -652,32 +804,21 @@ export const render = ({ output }) => {
               // frozen bar, no stale badge, nothing to notice.
               const held = Boolean(m.carried_over);
               return (
-                <div className="cw-metric" key={key}>
-                  <div className="cw-metric-top">
-                    <span className="cw-metric-label">{m.label || key}</span>
-                    {held && (
-                      <span
-                        className="cw-metric-held"
-                        title="Not in the last response — showing the previous value."
-                      >
-                        held
-                      </span>
-                    )}
-                    {reset && <span className="cw-metric-reset">{reset}</span>}
-                    <span className="cw-metric-pct">{pct}%</span>
-                  </div>
-                  <div className="cw-track">
-                    <div
-                      className="cw-fill"
-                      data-level={levelFor(pct)}
-                      data-held={held ? "true" : undefined}
-                      style={{ width: `${pct}%` }}
-                    />
-                  </div>
-                  <PaceLine pace={m.pace} held={held} />
-                </div>
+                <MetricBar
+                  key={key}
+                  label={m.label || key}
+                  pct={pct}
+                  reset={reset}
+                  chip={held ? "held" : null}
+                  chipTitle="Not in the last response — showing the previous value."
+                  provider="claude"
+                  pace={m.pace}
+                />
               );
             })}
+          </div>
+
+          <GeminiSection view={geminiViewFor(cache, Date.now())} />
         </div>
 
         {hasData && <StatsRow stats={stats} />}
@@ -713,7 +854,7 @@ export const render = ({ output }) => {
 // ---------------------------------------------------------------------------
 
 const CSS = `
-.cw-root { --coral:#CC785C; --coral-dim:#B5654B; --cream:#F2E7DC; }
+.cw-root { --coral:#CC785C; --coral-dim:#B5654B; --cream:#F2E7DC; --gemini:#6F9CF0; }
 
 /*
  * Both themes run dark chrome, tinted cobalt to sit with the desktop wallpaper
@@ -832,6 +973,36 @@ const CSS = `
 }
 .cw-fill[data-level="warn"] { background: #D9924A; }
 .cw-fill[data-level="crit"] { background: #C4553F; }
+/* Gemini's ok bars are cool blue so the two providers never read as one
+   series; warn and crit stay shared so 70% and 90% mean the same colour on
+   either side. Scoped to data-level ok so the severity rules above still win. */
+.cw-fill[data-provider="gemini"][data-level="ok"] { background: var(--gemini); }
+
+/* ---- provider groups ----
+   Small-caps subheads, quieter than the bar labels: they say whose numbers
+   follow, they are not the numbers. A hairline separates the two groups. */
+.cw-provider { display: flex; flex-direction: column; gap: 9px; }
+.cw-provider + .cw-provider { margin-top: 2px; padding-top: 8px; border-top: 1px solid var(--track); }
+.cw-provider-head {
+  display: flex; align-items: center; gap: 5px;
+  margin-bottom: -4px;
+  font-size: 9.5px; font-weight: 600; letter-spacing: 0.08em;
+  text-transform: uppercase; color: var(--text-2);
+}
+.cw-provider-mark { width: 6px; height: 6px; border-radius: 2px; background: var(--coral); }
+.cw-provider-head[data-provider="gemini"] .cw-provider-mark { background: var(--gemini); }
+.cw-provider-age {
+  margin-left: auto;
+  font-weight: 400; letter-spacing: 0; text-transform: none;
+  font-variant-numeric: tabular-nums;
+}
+/* No bars, no percentages: an unsourced provider is one muted line that says
+   so and says how to fix it. */
+.cw-unsourced {
+  display: flex; align-items: center; gap: 6px;
+  font-size: 10.5px; color: var(--text-2);
+}
+.cw-unsourced code { font-family: "SF Mono", Menlo, monospace; font-size: 10px; }
 
 /* A held bar is drawn as a hatch rather than a solid: at 5px tall a colour
    change alone reads as another severity level, which is the opposite of the

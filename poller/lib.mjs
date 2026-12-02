@@ -234,11 +234,21 @@ export function readCache() {
   }
 }
 
-/** Atomic write so the widget never reads a half-written file mid-refresh. */
+/**
+ * Atomic write so the widget never reads a half-written file mid-refresh.
+ *
+ * The top-level `gemini` block belongs to manual-entry.mjs, not the scraper.
+ * It is re-read from disk HERE, at write time, rather than carried from the
+ * readCache() at the start of a poll: a fetch can take seconds, and a Gemini
+ * entry typed in during that window would otherwise be overwritten with the
+ * older copy. A caller that sets `gemini` itself wins.
+ */
 export function writeCache(obj) {
   mkdirSync(dirname(CACHE_PATH), { recursive: true });
+  const gemini = Object.hasOwn(obj, "gemini") ? obj.gemini : readCache()?.gemini;
+  const out = gemini === undefined ? obj : { ...obj, gemini };
   const tmp = `${CACHE_PATH}.tmp`;
-  writeFileSync(tmp, `${JSON.stringify(obj, null, 2)}\n`, "utf8");
+  writeFileSync(tmp, `${JSON.stringify(out, null, 2)}\n`, "utf8");
   renameSync(tmp, CACHE_PATH);
 }
 
