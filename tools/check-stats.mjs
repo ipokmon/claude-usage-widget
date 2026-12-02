@@ -30,8 +30,14 @@ const {
   shortToolName,
   firstCompleteDay,
   recentDateKeys,
+  canonicalToolName,
+  claudeTokenWindow,
+  GEMINI_TOOL_ALIASES,
+  CLAUDE_WINDOW_5H_MS,
+  CLAUDE_WINDOW_7D_MS,
   PACE_MIN_ELAPSED_MS,
 } = await import("../poller/stats-lib.mjs");
+const { mergeUsage } = await import("../poller/stats.mjs");
 
 let failed = 0;
 function check(name, ok, detail = "") {
@@ -149,6 +155,61 @@ check("20 replies is enough", ph.status === "ok", JSON.stringify(ph));
 ph = peakHour([...Array(10).fill(at(2026, 10, 18, 9)), ...Array(10).fill(at(2026, 10, 18, 22))], now, fcd);
 check("ties go to the earlier hour", ph.hour === 9, JSON.stringify(ph));
 
+// --- combined with Gemini ---------------------------------------------------
+console.log("combined with gemini");
+check("Gemini tool names group under the Claude tool", canonicalToolName("run_command") === "Bash" && canonicalToolName("read_file") === "Read" && canonicalToolName("edit_file") === "Edit" && canonicalToolName("write_file") === "Write");
+check("Claude and unknown names pass through", canonicalToolName("Bash") === "Bash" && canonicalToolName("swarm") === "swarm" && canonicalToolName("toString") === "toString");
+// Claude in window: Bash 5, Edit 3. Gemini adds Bash 2 (run_command), Edit 5.
+t = topTool(calls, now, fcd, 7, { run_command: 2, edit_file: 5 });
+check("Gemini calls add to the grouped tool", t.name === "Edit" && t.count === 8 && t.gemini_count === 5 && t.total === 15, JSON.stringify(t));
+t = topTool([], now, fcd, 7, { run_command: 1 });
+check("Gemini-only window still names a winner", t.status === "ok" && t.name === "Bash" && t.gemini_count === 1, JSON.stringify(t));
+t = topTool(calls, now, fcd, 7, { run_command: -5, read_file: 2.5, edit_file: "9" });
+check("malformed Gemini tallies are skipped, not coerced", t.name === "Bash" && t.total === 8, JSON.stringify(t));
+
+const hours = new Array(24).fill(0);
+hours[3] = 15;
+ph = peakHour(replies, now, fcd, 14, 20, hours);
+check("Gemini turns join the hourly histogram", ph.hour === 3 && ph.count === 15 && ph.sample === 37, JSON.stringify(ph));
+ph = peakHour(replies.slice(0, 10), now, fcd, 14, 20, hours);
+check("Gemini turns count toward the minimum sample", ph.status === "ok" && ph.sample === 25, JSON.stringify(ph));
+ph = peakHour(replies, now, fcd, 14, 20, [1, 2, 3]);
+check("a malformed histogram is ignored whole", ph.hour === 22 && ph.sample === 22, JSON.stringify(ph));
+
+s = streak([at(2026, 10, 19)], now, fcd, { dates: ["2026-10-17", "2026-10-18"], firstCompleteDay: "2026-10-06" });
+check("Gemini days bridge Claude gaps", s.days === 3 && s.active_today && !s.capped, JSON.stringify(s));
+s = streak([], now, fcd, { dates: ["2026-10-18", "2026-10-25", "junk"], firstCompleteDay: "2026-10-06" });
+check("Gemini-only streak; future and malformed dates ignored", s.days === 1 && !s.active_today, JSON.stringify(s));
+s = streak(longRun, now, "2026-10-01", { dates: [], firstCompleteDay: "2026-10-11" });
+check("a run stopping on a day Gemini never scanned is capped", s.days === 10 && s.capped, JSON.stringify(s));
+s = streak(longRun, now, "2026-10-01", { dates: [], firstCompleteDay: "2026-10-09" });
+check("a run stopping on a day Gemini did scan is not capped", s.days === 10 && !s.capped, JSON.stringify(s));
+
+// --- Claude token windows ---------------------------------------------------
+console.log("claude tokens");
+const NOWT = at(2026, 10, 19, 12);
+const rep = new Map([
+  ["a", NOWT - 1 * H], // in 5h and 7d
+  ["b", NOWT - 5 * H], // exactly 5h: rolled off (window is (now-5h, now])
+  ["c", NOWT - 6 * 24 * H], // 7d only
+  ["d", NOWT - 7 * 24 * H], // exactly 7d: rolled off
+  ["e", NOWT + 60 * 1000], // future: excluded
+  ["f", NOWT - 2 * H], // in 5h, no usage: incomplete
+]);
+const use = new Map([["a", [100, 10]], ["b", [200, 20]], ["c", [400, 40]], ["d", [800, 80]], ["e", [9999, 9]]]);
+let tw = claudeTokenWindow(rep, use, NOWT, CLAUDE_WINDOW_5H_MS, "2026-09-01");
+check("5h sums input + output of in-window replies only", tw.input_tokens === 100 && tw.output_tokens === 10 && tw.non_cache_tokens === 110 && tw.replies === 1, JSON.stringify(tw));
+check("a reply with no usage is incomplete and flags partial, not zero", tw.incomplete === 1 && tw.partial === true, JSON.stringify(tw));
+use.set("f", [1, 1]);
+tw = claudeTokenWindow(rep, use, NOWT, CLAUDE_WINDOW_7D_MS, "2026-09-01");
+check("7d includes the 5h boundary and 6d replies, not the 7d boundary", tw.non_cache_tokens === 110 + 220 + 440 + 2 && tw.replies === 4 && tw.partial === false, JSON.stringify(tw));
+tw = claudeTokenWindow(rep, use, NOWT, CLAUDE_WINDOW_7D_MS, "2026-10-15");
+check("a 7d window older than the transcript record is partial", tw.partial === true, JSON.stringify(tw));
+check("no record at all is partial", claudeTokenWindow({}, {}, NOWT, CLAUDE_WINDOW_5H_MS, null).partial === true);
+check("plain objects work like Maps", claudeTokenWindow({ a: NOWT - H }, { a: [3, 4] }, NOWT, CLAUDE_WINDOW_5H_MS, "2026-09-01").non_cache_tokens === 7);
+check("usage takes the per-field max across a reply's lines", JSON.stringify(mergeUsage([10, 5], { input_tokens: 10, output_tokens: 7 })) === "[10,7]");
+check("a malformed usage block keeps the previous figure", JSON.stringify(mergeUsage([10, 5], { input_tokens: "10", output_tokens: 7 })) === "[10,5]" && mergeUsage(undefined, {}) === null);
+
 // --- scanner (real poller/stats.mjs against a fixture projects dir) ---------
 console.log("scanner");
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -157,24 +218,28 @@ const projects = join(dir, "projects");
 mkdirSync(join(projects, "a"), { recursive: true });
 mkdirSync(join(projects, "b"));
 const iso = new Date().toISOString();
-const reply = (id, tools = [], model = "claude-opus-5-5") =>
+const reply = (id, tools = [], model = "claude-opus-5-5", usage = undefined) =>
   JSON.stringify({
     type: "assistant",
     timestamp: iso,
-    message: { id, model, content: tools.map(([tid, name]) => ({ type: "tool_use", id: tid, name })) },
+    message: { id, model, usage, content: tools.map(([tid, name]) => ({ type: "tool_use", id: tid, name })) },
   });
+const u = (input_tokens, output_tokens) => ({ input_tokens, output_tokens, cache_read_input_tokens: 5000, cache_creation_input_tokens: 700 });
 writeFileSync(
   join(projects, "a", "s1.jsonl"),
   [
-    reply("m1", [["t1", "Bash"]]),
-    reply("m1", []), // same reply, second content block
-    reply("syn", [["t9", "Bash"]], "<synthetic>"),
+    reply("m1", [["t1", "Bash"]], undefined, u(10, 5)), // written mid-stream
+    reply("m1", [], undefined, u(10, 7)), // same reply, second content block, final count
+    reply("syn", [["t9", "Bash"]], "<synthetic>", u(9999, 9999)),
     "{not json",
     JSON.stringify({ type: "user", timestamp: iso, message: { content: "hi" } }),
   ].join("\n")
 );
 // A resumed session repeats m1/t1 in a second file.
-writeFileSync(join(projects, "b", "s2.jsonl"), [reply("m1", [["t1", "Bash"]]), reply("m2", [["t2", "Edit"]])].join("\n"));
+writeFileSync(
+  join(projects, "b", "s2.jsonl"),
+  [reply("m1", [["t1", "Bash"]], undefined, u(10, 7)), reply("m2", [["t2", "Edit"]], undefined, u(100, 50))].join("\n")
+);
 // Backdate mtimes so the record counts as complete for every window; otherwise
 // everything is `partial` from the coverage rule and the checks below are moot.
 const old = new Date(Date.now() - 40 * 24 * H);
@@ -198,6 +263,14 @@ check("tool calls dedupe on tool_use id; synthetic lines are skipped", sc.stats.
 check("a bad line is counted, not fatal", sc.stats.scanned.bad_lines === 1 && sc.code === 0, JSON.stringify(sc.stats.scanned));
 check("a complete record is not partial", sc.stats.top_tool.partial === false && sc.stats.peak_hour.status === "insufficient" && sc.stats.streak.partial === undefined, JSON.stringify(sc.stats.top_tool));
 check("active today gives a 1-day streak", sc.stats.streak.days === 1 && sc.stats.streak.active_today, JSON.stringify(sc.stats.streak));
+const ct = sc.stats.claude_tokens;
+check(
+  "Claude 5h tokens: input + output, max per reply, once across files, synthetic skipped, cache excluded",
+  ct?.w5h?.non_cache_tokens === 17 + 150 && ct.w5h.input_tokens === 110 && ct.w5h.replies === 2 && ct.w5h.partial === false,
+  JSON.stringify(ct?.w5h)
+);
+check("Claude 7d tokens match 5h when all replies are recent", ct?.w7d?.non_cache_tokens === 167 && ct.w7d.window_ms === 7 * 24 * H, JSON.stringify(ct?.w7d));
+check("no gemini block: stats are Claude-only", JSON.stringify(sc.stats.providers) === '["claude"]', JSON.stringify(sc.stats.providers));
 
 // A file parsed earlier that turns unreadable keeps its last good parse.
 chmodSync(join(projects, "b", "s2.jsonl"), 0o000);
@@ -222,6 +295,54 @@ check(
 );
 chmodSync(join(projects, "b", "locked.jsonl"), 0o644);
 
+// Gemini activity left in stats.json by gemini-stats.mjs joins the combined
+// stats when fresh, and is ignored when its scanner has stopped.
+const statsFile = join(dir, "cache", "stats.json");
+const [todayKey, yesterdayKey] = recentDateKeys(Date.now(), 2);
+const hist = new Array(24).fill(0);
+hist[3] = 30;
+const withGemini = (computedAt, partial = false) => {
+  const prev = JSON.parse(readFileSync(statsFile, "utf8"));
+  writeFileSync(
+    statsFile,
+    JSON.stringify({
+      ...prev,
+      gemini: {
+        schema: 1,
+        status: "ok",
+        computed_at: new Date(computedAt).toISOString(),
+        w5h: { non_cache_tokens: 42 },
+        activity: {
+          first_complete_day: recentDateKeys(Date.now(), 14)[13],
+          active_dates: [yesterdayKey, todayKey],
+          tool_counts_7d: { run_command: 3, edit_file: 1, swarm: 1 },
+          tool_calls_7d: 5,
+          hour_counts_14d: hist,
+          replies_14d: 30,
+          partial,
+        },
+      },
+    })
+  );
+};
+withGemini(Date.now());
+sc = runScan(projects);
+check("fresh gemini activity: providers list both", JSON.stringify(sc.stats.providers) === '["claude","gemini"]', JSON.stringify(sc.stats.providers));
+check("combined streak counts a Gemini-only day", sc.stats.streak.days === 2 && sc.stats.streak.active_today, JSON.stringify(sc.stats.streak));
+check(
+  "combined top tool groups run_command with Bash",
+  sc.stats.top_tool.name === "Bash" && sc.stats.top_tool.count === 4 && sc.stats.top_tool.gemini_count === 3 && sc.stats.top_tool.total === 8,
+  JSON.stringify(sc.stats.top_tool)
+);
+check("combined peak hour uses Gemini turns", sc.stats.peak_hour.status === "ok" && sc.stats.peak_hour.hour === 3 && sc.stats.peak_hour.sample === 33, JSON.stringify(sc.stats.peak_hour));
+check("Claude tokens never include Gemini", sc.stats.claude_tokens.w5h.non_cache_tokens === 167 + 0 && sc.stats.gemini?.w5h?.non_cache_tokens === 42, JSON.stringify(sc.stats.claude_tokens.w5h));
+withGemini(Date.now(), true);
+sc = runScan(projects);
+check("a partial Gemini scan flags the combined stats partial", sc.stats.top_tool.partial === true && sc.stats.streak.partial === true, JSON.stringify(sc.stats.top_tool));
+withGemini(Date.now() - 2 * H);
+sc = runScan(projects);
+check("stale gemini activity is ignored, block kept", JSON.stringify(sc.stats.providers) === '["claude"]' && sc.stats.streak.days === 1 && sc.stats.gemini?.status === "ok", JSON.stringify(sc.stats.providers));
+
 sc = runScan(join(dir, "does-not-exist"));
 check(
   "a failed scan keeps the previous stats and records the error",
@@ -243,6 +364,9 @@ const missing = [...wanted].filter((k) => !iconKeys.has(k));
 check("every mapped tool has bubble art", wanted.size > 0 && missing.length === 0, `missing: ${missing.join()}`);
 const unused = [...iconKeys].filter((k) => k !== "other" && !wanted.has(k));
 check("no bubble art is unreachable", unused.length === 0, `unused: ${unused.join()}`);
+const mappedNames = new Set([...block("const TOOL_ICON_FOR = {").matchAll(/^  (\w+): "/gm)].map((m) => m[1]));
+const unmappedAliases = [...new Set(Object.values(GEMINI_TOOL_ALIASES))].filter((n) => !mappedNames.has(n));
+check("every Gemini alias lands on a tool with its own bubble", mappedNames.size > 0 && unmappedAliases.length === 0, `unmapped: ${unmappedAliases.join()}`);
 
 const propgenSrc = readFileSync(join(ROOT, "tools", "propgen.mjs"), "utf8");
 const artStart = propgenSrc.indexOf("const TOOL_ICON_ART = {");

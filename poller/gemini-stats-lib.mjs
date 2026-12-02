@@ -12,10 +12,20 @@
 // Null-vs-zero: an entry with a missing or malformed count is skipped and
 // counted in `incomplete`, never summed as 0.
 
+import { recentDateKeys, localDateKey, TOP_TOOL_WINDOW_DAYS, PEAK_HOUR_WINDOW_DAYS } from "./stats-lib.mjs";
+
 const HOUR_MS = 3600 * 1000;
 
 export const WINDOW_5H_MS = 5 * HOUR_MS;
 export const WINDOW_7D_MS = 7 * 24 * HOUR_MS;
+
+/** The longest combined-stat window (peak hour, in local dates). */
+export const ACTIVITY_WINDOW_DAYS = PEAK_HOUR_WINDOW_DAYS;
+/**
+ * The scanner's mtime cutoff: one day wider than the 14 local dates, because
+ * across a DST fall-back those dates can span slightly more than 14 x 24h.
+ */
+export const SCAN_CUTOFF_MS = (ACTIVITY_WINDOW_DAYS + 1) * 24 * HOUR_MS;
 
 /** Token fields a calibration may measure against. */
 export const TOKEN_BASES = [
@@ -34,11 +44,18 @@ const isCount = (n) => typeof n === "number" && Number.isInteger(n) && n >= 0;
  * tuples (compact because the index persists them). A corrupt line, usually a
  * half-written last line of a live session, is counted and skipped.
  *
+ * Also returns, for the combined streak / top tool / peak hour: `replies`, the
+ * timestamp of every dated PLANNER_RESPONSE (a turn counts as activity even
+ * when its token counts are unusable), and `tools`, one [ts, name] per entry
+ * of its `tool_calls` array.
+ *
  * @param {string} text
- * @returns {{ entries: number[][], badLines: number, incomplete: number }}
+ * @returns {{ entries: number[][], replies: number[], tools: Array<[number, string]>, badLines: number, incomplete: number }}
  */
 export function parseGeminiTranscript(text) {
   const entries = [];
+  const replies = [];
+  const tools = [];
   let badLines = 0;
   let incomplete = 0;
   for (const line of text.split("\n")) {
@@ -52,6 +69,12 @@ export function parseGeminiTranscript(text) {
     }
     if (e?.type !== "PLANNER_RESPONSE") continue;
     const ts = Date.parse(e.created_at ?? "");
+    if (!Number.isNaN(ts)) {
+      replies.push(ts);
+      for (const c of Array.isArray(e.tool_calls) ? e.tool_calls : []) {
+        if (typeof c?.name === "string" && c.name) tools.push([ts, c.name]);
+      }
+    }
     const { input_tokens: inp, cache_read_tokens: cr, output_tokens: out } = e;
     if (Number.isNaN(ts) || !isCount(inp) || !isCount(cr) || !isCount(out)) {
       incomplete += 1;
@@ -59,7 +82,51 @@ export function parseGeminiTranscript(text) {
     }
     entries.push([ts, inp, cr, out]);
   }
-  return { entries, badLines, incomplete };
+  return { entries, replies, tools, badLines, incomplete };
+}
+
+/**
+ * Gemini's share of the combined stats, pre-windowed on the same local
+ * calendar as poller/stats-lib.mjs so stats.mjs can add it straight in:
+ *   active_dates     local dates with a turn, last ACTIVITY_WINDOW_DAYS
+ *   tool_counts_7d   raw tool name -> calls over the last 7 local dates
+ *   hour_counts_14d  turns per local hour over the last 14 local dates
+ * `first_complete_day` is the oldest date fully covered: the scanner opens
+ * every file touched in the last 14 x 24h, which spans all 14 local dates.
+ *
+ * @param {number[]} replies  PLANNER_RESPONSE timestamps
+ * @param {Array<[number, string]>} tools
+ */
+export function activityFor(replies, tools, now) {
+  const keys14 = recentDateKeys(now, ACTIVITY_WINDOW_DAYS);
+  const in14 = new Set(keys14);
+  const in7 = new Set(recentDateKeys(now, TOP_TOOL_WINDOW_DAYS));
+  const dates = new Set();
+  const byHour = new Array(24).fill(0);
+  let sample = 0;
+  for (const ts of replies) {
+    if (ts > now) continue;
+    const key = localDateKey(ts);
+    if (!in14.has(key)) continue;
+    dates.add(key);
+    byHour[new Date(ts).getHours()] += 1;
+    sample += 1;
+  }
+  const toolCounts = {};
+  let toolTotal = 0;
+  for (const [ts, name] of tools) {
+    if (ts > now || !in7.has(localDateKey(ts))) continue;
+    toolCounts[name] = (toolCounts[name] ?? 0) + 1;
+    toolTotal += 1;
+  }
+  return {
+    first_complete_day: keys14[keys14.length - 1],
+    active_dates: [...dates].sort(),
+    tool_counts_7d: toolCounts,
+    tool_calls_7d: toolTotal,
+    hour_counts_14d: byHour,
+    replies_14d: sample,
+  };
 }
 
 /**

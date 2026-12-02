@@ -82,6 +82,36 @@ function windowCovered(keys, firstCompleteDay) {
   return firstCompleteDay !== null && keys[keys.length - 1] >= firstCompleteDay;
 }
 
+/**
+ * Antigravity (Gemini) tool names -> the Claude Code tool that does the same
+ * job, so the combined top tool groups like with like ("Bash" is shell work
+ * from either agent) and the bubble art keyed on Claude names covers both.
+ * Names seen in this Mac's transcripts plus their documented siblings; anything
+ * unlisted passes through under its own name and gets the gear bubble.
+ */
+export const GEMINI_TOOL_ALIASES = Object.freeze({
+  run_command: "Bash",
+  read_file: "Read",
+  view_file: "Read",
+  edit_file: "Edit",
+  replace_file_content: "Edit",
+  multi_replace_file_content: "Edit",
+  write_file: "Write",
+  write_to_file: "Write",
+  grep_search: "Grep",
+  find_by_name: "Glob",
+  list_dir: "Glob",
+  search_web: "WebSearch",
+  read_url_content: "WebFetch",
+  webview_browser: "WebFetch",
+});
+
+/** One name per tool across providers; Claude names map to themselves. */
+export function canonicalToolName(name) {
+  const s = String(name);
+  return Object.hasOwn(GEMINI_TOOL_ALIASES, s) ? GEMINI_TOOL_ALIASES[s] : s;
+}
+
 /** `mcp__server__tool` reads as just `tool` on a 350px card. */
 export function shortToolName(name) {
   const parts = String(name).split("__");
@@ -93,15 +123,30 @@ export function shortToolName(name) {
  * Claude's own bookkeeping tools included: filtering some out would be a
  * definition nobody can see on the card.
  *
+ * Names are grouped through canonicalToolName(), so Gemini's `run_command`
+ * and Claude's `Bash` are one tool. `extraCounts` is another provider's
+ * per-name tally over the same `days` local dates (Gemini's, already windowed
+ * by poller/gemini-stats-lib.mjs activityFor); `gemini_count` says how much
+ * of the winner came from it.
+ *
  * @param {Array<{ ts: number, name: string }>} calls  deduplicated tool calls
+ * @param {Record<string, number> | null} [extraCounts]
  */
-export function topTool(calls, now, firstCompleteDay, days = TOP_TOOL_WINDOW_DAYS) {
+export function topTool(calls, now, firstCompleteDay, days = TOP_TOOL_WINDOW_DAYS, extraCounts = null) {
   const keys = recentDateKeys(now, days);
   const inWindow = new Set(keys);
   const counts = new Map();
+  const extra = new Map();
   for (const c of calls) {
     if (c.ts > now || !inWindow.has(localDateKey(c.ts))) continue;
-    counts.set(c.name, (counts.get(c.name) ?? 0) + 1);
+    const name = canonicalToolName(c.name);
+    counts.set(name, (counts.get(name) ?? 0) + 1);
+  }
+  for (const [raw, n] of Object.entries(extraCounts ?? {})) {
+    if (!Number.isInteger(n) || n <= 0) continue; // malformed tally: skip, never coerce
+    const name = canonicalToolName(raw);
+    counts.set(name, (counts.get(name) ?? 0) + n);
+    extra.set(name, (extra.get(name) ?? 0) + n);
   }
   const total = [...counts.values()].reduce((s, n) => s + n, 0);
   if (total === 0) return { status: "insufficient", window_days: days, total: 0 };
@@ -113,6 +158,7 @@ export function topTool(calls, now, firstCompleteDay, days = TOP_TOOL_WINDOW_DAY
     name,
     display_name: shortToolName(name),
     count,
+    gemini_count: extra.get(name) ?? 0,
     total,
     window_days: days,
     partial: !windowCovered(keys, firstCompleteDay),
@@ -123,9 +169,21 @@ export function topTool(calls, now, firstCompleteDay, days = TOP_TOOL_WINDOW_DAY
  * Local hour (0-23) with the most Claude replies over the last `days` dates.
  * Replies, not prompts: one prompt can drive an hour of agentic work.
  *
+ * `extraByHour` is another provider's 24-slot reply histogram over the same
+ * `days` local dates (Gemini's PLANNER_RESPONSE turns); a malformed one is
+ * ignored rather than half-added.
+ *
  * @param {number[]} replyTimes  deduplicated assistant-message timestamps
+ * @param {number[] | null} [extraByHour]
  */
-export function peakHour(replyTimes, now, firstCompleteDay, days = PEAK_HOUR_WINDOW_DAYS, minSample = PEAK_HOUR_MIN_SAMPLE) {
+export function peakHour(
+  replyTimes,
+  now,
+  firstCompleteDay,
+  days = PEAK_HOUR_WINDOW_DAYS,
+  minSample = PEAK_HOUR_MIN_SAMPLE,
+  extraByHour = null
+) {
   const keys = recentDateKeys(now, days);
   const inWindow = new Set(keys);
   const byHour = new Array(24).fill(0);
@@ -134,6 +192,12 @@ export function peakHour(replyTimes, now, firstCompleteDay, days = PEAK_HOUR_WIN
     if (ts > now || !inWindow.has(localDateKey(ts))) continue;
     byHour[new Date(ts).getHours()] += 1;
     sample += 1;
+  }
+  if (isHourHistogram(extraByHour)) {
+    for (let h = 0; h < 24; h += 1) {
+      byHour[h] += extraByHour[h];
+      sample += extraByHour[h];
+    }
   }
   if (sample < minSample) return { status: "insufficient", sample, window_days: days };
 
@@ -156,10 +220,21 @@ export function peakHour(replyTimes, now, firstCompleteDay, days = PEAK_HOUR_WIN
  *
  * `capped` means the run reaches the oldest day the transcripts fully cover:
  * the true streak is at least `days` and may be longer.
+ *
+ * `extra` adds another provider's active dates ("YYYY-MM-DD", local). Its
+ * `firstCompleteDay` is the oldest date that provider's scan fully covers
+ * (Gemini only scans 14 days). A run that stops on a day older than that may
+ * have been kept alive by the other provider, so it is `capped` too.
+ *
+ * @param {{ dates: string[], firstCompleteDay: string|null } | null} [extra]
  */
-export function streak(replyTimes, now, firstCompleteDay) {
+export function streak(replyTimes, now, firstCompleteDay, extra = null) {
   const active = new Set();
   for (const ts of replyTimes) if (ts <= now) active.add(localDateKey(ts));
+  const today = dateKeyDaysAgo(now, 0);
+  for (const d of Array.isArray(extra?.dates) ? extra.dates : []) {
+    if (typeof d === "string" && /^\d{4}-\d{2}-\d{2}$/.test(d) && d <= today) active.add(d);
+  }
 
   const keyAt = (i) => dateKeyDaysAgo(now, i);
   const activeToday = active.has(keyAt(0));
@@ -171,8 +246,69 @@ export function streak(replyTimes, now, firstCompleteDay) {
     i += 1;
   }
   const earliest = days > 0 ? keyAt(i - 1) : null;
-  const capped = earliest !== null && (firstCompleteDay === null || earliest <= firstCompleteDay);
+  // keyAt(i) is the inactive day that ended the run.
+  const extraBlind = extra ? !(typeof extra.firstCompleteDay === "string" && keyAt(i) >= extra.firstCompleteDay) : false;
+  const capped =
+    earliest !== null && (firstCompleteDay === null || earliest <= firstCompleteDay || extraBlind);
   return { status: "ok", days, active_today: activeToday, capped };
+}
+
+function isHourHistogram(a) {
+  return Array.isArray(a) && a.length === 24 && a.every((n) => Number.isInteger(n) && n >= 0);
+}
+
+export const CLAUDE_WINDOW_5H_MS = 5 * HOUR_MS;
+export const CLAUDE_WINDOW_7D_MS = 7 * 24 * HOUR_MS;
+
+/**
+ * Claude Code's own token use over the rolling window (now - windowMs, now]:
+ * input_tokens + output_tokens per reply (non-cache; cache reads and writes
+ * are left out, matching Gemini's non_cache_tokens). This Mac's Claude Code
+ * only - NOT the account-wide figure behind the % bars, which also counts
+ * claude.ai and other machines.
+ *
+ * A reply in the window with no usable usage block is skipped and counted in
+ * `incomplete`, never summed as 0; either that or a window older than the
+ * transcript record flags `partial`.
+ *
+ * @param {Map<string, number> | Record<string, number>} replies  message id -> ts
+ * @param {Map<string, number[]> | Record<string, number[]>} usage  message id -> [input, output]
+ */
+export function claudeTokenWindow(replies, usage, now, windowMs, firstCompleteDay) {
+  const rep = replies instanceof Map ? replies : new Map(Object.entries(replies ?? {}));
+  const use = usage instanceof Map ? usage : new Map(Object.entries(usage ?? {}));
+  const from = now - windowMs;
+  let input = 0;
+  let output = 0;
+  let count = 0;
+  let incomplete = 0;
+  for (const [id, ts] of rep) {
+    if (ts <= from || ts > now) continue;
+    const u = use.get(id);
+    if (!Array.isArray(u) || !Number.isInteger(u[0]) || !Number.isInteger(u[1]) || u[0] < 0 || u[1] < 0) {
+      incomplete += 1;
+      continue;
+    }
+    input += u[0];
+    output += u[1];
+    count += 1;
+  }
+  // Covered when the window starts no earlier than local midnight of the first
+  // complete day.
+  let covered = false;
+  if (typeof firstCompleteDay === "string") {
+    const [y, m, d] = firstCompleteDay.split("-").map(Number);
+    covered = from >= new Date(y, m - 1, d).getTime();
+  }
+  return {
+    input_tokens: input,
+    output_tokens: output,
+    non_cache_tokens: input + output,
+    replies: count,
+    incomplete,
+    window_ms: windowMs,
+    partial: incomplete > 0 || !covered,
+  };
 }
 
 /**

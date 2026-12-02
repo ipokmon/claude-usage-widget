@@ -241,7 +241,10 @@ function Stat({ value, label, title }) {
  * past the oldest transcript Claude Code has kept.
  */
 function StatsRow({ stats }) {
-  const scope = "From this Mac's Claude Code transcripts.";
+  const withGemini = Array.isArray(stats?.providers) && stats.providers.includes("gemini");
+  const scope = withGemini
+    ? "From this Mac's Claude Code and Antigravity (Gemini) transcripts."
+    : "From this Mac's Claude Code transcripts.";
   if (!stats) {
     return (
       <div className="cw-stats" title={`${scope} Run: node poller/stats.mjs`}>
@@ -267,14 +270,16 @@ function StatsRow({ stats }) {
       <Stat
         value={st?.status === "ok" ? `${st.days}${st.capped ? "+" : ""}d` : null}
         label={`${st?.active_today === false && st?.days > 0 ? "streak · not yet today" : "streak"}${partial(st)}`}
-        title={`Consecutive days with Claude Code activity.${st?.capped ? " Older transcripts are deleted, so it may be longer." : ""}\n${scope}${err}${staleNote}`}
+        title={`Consecutive days with ${withGemini ? "Claude Code or Gemini" : "Claude Code"} activity.${st?.capped ? " Older transcripts are deleted, so it may be longer." : ""}\n${scope}${err}${staleNote}`}
       />
       <Stat
         value={tool?.status === "ok" ? tool.display_name : null}
         label={`top tool${tool?.window_days ? ` · ${tool.window_days}d` : ""}${partial(tool)}`}
         title={`${
           tool?.status === "ok"
-            ? `${tool.name}: ${tool.count} of ${tool.total} tool calls in the last ${tool.window_days} days.`
+            ? `${tool.name}: ${tool.count} of ${tool.total} tool calls in the last ${tool.window_days} days${
+                tool.gemini_count > 0 ? ` (${tool.gemini_count} from Gemini, its tool names grouped with Claude's)` : ""
+              }.`
             : absent(tool, "No tool calls in the window.")
         }\n${scope}${err}${staleNote}`}
       />
@@ -283,7 +288,7 @@ function StatsRow({ stats }) {
         label={`peak hour${peak?.window_days ? ` · ${peak.window_days}d` : ""}${partial(peak)}`}
         title={`${
           peak?.status === "ok"
-            ? `${peak.count} of ${peak.sample} Claude replies in the last ${peak.window_days} days landed in this hour.`
+            ? `${peak.count} of ${peak.sample} ${withGemini ? "Claude replies and Gemini turns" : "Claude replies"} in the last ${peak.window_days} days landed in this hour.`
             : absent(peak, `Too few replies to call a peak (${peak?.sample}).`)
         }\n${scope}${err}${staleNote}`}
       />
@@ -341,26 +346,17 @@ function GeminiRow({ row, gemini }) {
   const est = gemini[row.est];
   const hasEst = est?.status === "ok";
   const tok = fmtTokens(hasEst ? est.used : w?.non_cache_tokens);
-  const turns = typeof w?.turns === "number" ? w.turns : null;
   // The track is always drawn so the row height never depends on the cap
   // state; only the fill needs an estimate. No estimate (config error) leaves
-  // an empty track and counts, never a 0% that would read as "unused".
+  // an empty track and a dash for the %, never a 0% that would read as
+  // "unused". Turns are in the tooltip.
   return (
     <div className="cw-gem-row" title={w ? geminiTitle(w, row, est, gemini) : "Gemini scan unavailable."}>
       <div className="cw-gem-top">
         <span className="cw-gem-label">{row.label}</span>
         <span className="cw-gem-chip">est</span>
         {w?.partial && <span className="cw-gem-chip">partial</span>}
-        {hasEst ? (
-          <span className="cw-gem-value">
-            {est.pct}%<span className="cw-gem-sub"> · {tok}</span>
-          </span>
-        ) : (
-          <span className="cw-gem-value">
-            {tok ?? "—"}
-            <span className="cw-gem-sub"> tok · {turns ?? "—"}t</span>
-          </span>
-        )}
+        <ValueGroup tok={tok} pct={hasEst ? est.pct : null} />
       </div>
       <div className="cw-track">
         {hasEst && (
@@ -377,9 +373,48 @@ function GeminiRow({ row, gemini }) {
 }
 
 /**
- * Two rows under the Claude section. Hidden entirely when there is no
- * Antigravity brain dir (status "no_source") or no gemini block yet: an empty
- * section for a tool the user does not run is noise, and zeros would be a lie.
+ * Right edge of every bar row, Claude and Gemini alike: tokens, then the %.
+ * The % cell has a fixed min-width and right-aligned tabular digits, so all
+ * four percentages share one right edge and one column whatever the token
+ * string's length. `pct` null renders a dash, never 0%.
+ */
+function ValueGroup({ tok, pct, tokTitle, tokStale }) {
+  return (
+    <span className="cw-val">
+      {tok && (
+        <span className="cw-tok" title={tokTitle} data-stale={tokStale ? "true" : undefined}>
+          {tok}
+        </span>
+      )}
+      <span className="cw-metric-pct">{typeof pct === "number" ? `${pct}%` : "—"}</span>
+    </span>
+  );
+}
+
+/** Claude bar labels, matching the Gemini rows; the cache's own label is the fallback. */
+const CLAUDE_LABELS = { session: "Claude 5h", weekly: "Claude 7d" };
+
+/** Which stats.json claude_tokens window sits beside which Claude bar. */
+const CLAUDE_TOKEN_WINDOW = {
+  session: { key: "w5h", span: "5 hours" },
+  weekly: { key: "w7d", span: "7 days" },
+};
+
+function claudeTokenTitle(w, span) {
+  const n = (x) => (typeof x === "number" ? x.toLocaleString("en-US") : "—");
+  const lines = [
+    `Claude Code on this Mac, last ${span} (rolling): ${n(w.non_cache_tokens)} non-cache tokens (input ${n(w.input_tokens)} + output ${n(w.output_tokens)}) over ${n(w.replies)} replies.`,
+    "The % is the account-wide limit (every device and claude.ai); these tokens are this Mac's Claude Code only.",
+  ];
+  if (w.partial) lines.push("Partial: a transcript is missing or unreadable, or a reply had no usable token counts.");
+  return lines.join("\n");
+}
+
+/**
+ * Two rows directly under the Claude bars, in the same .cw-metrics stack.
+ * Hidden entirely when there is no Antigravity brain dir (status "no_source")
+ * or no gemini block yet: an empty section for a tool the user does not run
+ * is noise, and zeros would be a lie.
  */
 function GeminiSection({ gemini }) {
   if (!gemini || gemini.status === "no_source") return null;
@@ -702,7 +737,7 @@ export const render = ({ output }) => {
 
       <div className="cw-card">
         <header className="cw-header">
-          <div className="cw-title">Claude Usage</div>
+          <div className="cw-title">AI Usage</div>
           {hasData && stale && (
             <div
               className="cw-badge"
@@ -754,10 +789,12 @@ export const render = ({ output }) => {
               // happened while the Fable limit was absent from the plan: a
               // frozen bar, no stale badge, nothing to notice.
               const held = Boolean(m.carried_over);
+              const tw = CLAUDE_TOKEN_WINDOW[key];
+              const tokWin = tw ? stats?.claude_tokens?.[tw.key] : null;
               return (
                 <div className="cw-metric" key={key}>
                   <div className="cw-metric-top">
-                    <span className="cw-metric-label">{m.label || key}</span>
+                    <span className="cw-metric-label">{CLAUDE_LABELS[key] || m.label || key}</span>
                     {held && (
                       <span
                         className="cw-metric-held"
@@ -767,7 +804,12 @@ export const render = ({ output }) => {
                       </span>
                     )}
                     {reset && <span className="cw-metric-reset">{reset}</span>}
-                    <span className="cw-metric-pct">{pct}%</span>
+                    <ValueGroup
+                      tok={tokWin ? fmtTokens(tokWin.non_cache_tokens) : null}
+                      pct={pct}
+                      tokTitle={tokWin ? claudeTokenTitle(tokWin, tw.span) : undefined}
+                      tokStale={statsStale(stats)}
+                    />
                   </div>
                   <div className="cw-track">
                     <div
@@ -781,11 +823,12 @@ export const render = ({ output }) => {
                 </div>
               );
             })}
+
+          <GeminiSection gemini={stats?.gemini} />
         </div>
 
+        {/* trivia strip under all four bars, right above the room */}
         {hasData && <StatsRow stats={stats} />}
-
-        <GeminiSection gemini={stats?.gemini} />
 
         {/* ---- character stage: kept visually separate from the data ---- */}
         <div className="cw-stage">
@@ -923,8 +966,22 @@ const CSS = `
 }
 .cw-metric-label { font-size: 12.5px; font-weight: 500; letter-spacing: -0.01em; }
 .cw-metric-reset { font-size: 10.5px; color: var(--text-2); }
-.cw-metric-pct {
+/* Right edge of every bar row: tokens, then the %. The % cell is a fixed-width
+   right-aligned column, so 29% / 24% / 31% / 8% share one right edge whatever
+   sits to their left. The group keeps the 12.5px font so its line box, and so
+   the Claude row height, is the same as the bare % it replaced. */
+.cw-val {
   margin-left: auto;
+  display: inline-flex; align-items: baseline; gap: 6px;
+  font-size: 12.5px; white-space: nowrap;
+}
+.cw-tok {
+  font-size: 10.5px; color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+.cw-tok[data-stale="true"] { opacity: 0.5; }
+.cw-metric-pct {
+  min-width: 34px; text-align: right;
   font-size: 12.5px; font-weight: 600;
   font-variant-numeric: tabular-nums;
 }
@@ -993,18 +1050,16 @@ const CSS = `
 /* Gemini rows: a second provider, drawn with the Claude bar geometry
    (.cw-track / .cw-fill, 5px) but a cool-blue fill so the two never read as
    one series. warn/crit stay shared: 70% means the same thing on either.
+   They sit in the .cw-metrics stack under the Claude bars, no rule between.
    Every height here is fixed and the track is always drawn, so the section
-   is exactly 72px in every state (8 margin + 1 rule + 6 pad + 24 row + 9 gap
-   + 24 row; row = 15 top + 4 gap + 5 track), 0px when hidden. The
-   server-monitor widget below is positioned against that number. Change one,
-   update README. */
+   is exactly 66px in every state (9 .cw-metrics gap + 24 row + 9 gap + 24 row;
+   row = 15 top + 4 gap + 5 track), 0px when hidden. The server-monitor widget
+   below is positioned against that number. Change one, update README. */
 .cw-root[data-theme="light"] { --gemini: #4B8BF5; }
 .cw-root[data-theme="dark"]  { --gemini: #5B9BF8; }
 .cw-gem {
   display: flex; flex-direction: column; gap: 9px;
-  margin: 8px 16px 0;
-  border-top: 1px solid var(--track);
-  padding-top: 6px;
+  margin: 0;
 }
 .cw-gem[data-stale="true"] { opacity: 0.5; }
 .cw-gem-top {
@@ -1021,13 +1076,6 @@ const CSS = `
   border-radius: 3px; padding: 0 3px;
   opacity: 0.8;
 }
-.cw-gem-value {
-  margin-left: auto;
-  font-size: 12.5px; font-weight: 600;
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-}
-.cw-gem-sub { font-weight: 400; color: var(--text-2); }
 /* Specificity 0,3,0 beats the shared 0,2,0 warn/crit rules only at "ok". */
 .cw-fill[data-provider="gemini"][data-level="ok"] { background: var(--gemini); }
 

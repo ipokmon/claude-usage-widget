@@ -78,3 +78,13 @@ Round 1 on aac0751: PASS WITH ISSUES. Cap default/override/error logic, null-vs-
 - LOW 10M/50M are invented denominators that can trigger warn/crit -> **accepted**: CEO-specified defaults, chipped EST, tooltip names "default reference cap", SPEC records the assumption.
 - LOW user cap in `total_tokens` beside a default `non_cache_tokens` window -> **accepted**: documented; tooltip names the basis.
 Not tested by QA: WebKit rendering in Übersicht, real transcripts, server-monitor.jsx position, `--gemini` contrast.
+
+## 2026-12-01 | Design & stats alignment: AI Usage layout, Claude Code tokens, combined Claude + Gemini stats (build model: Opus 5.5; QA: Sonnet agent running qa-redteam.md, R1 as briefed, qa_tier.py not run) | PASS WITH ISSUES
+
+Round 1 on 98612f5: PASS WITH ISSUES, confidence medium. **Checkers not executed** (no `node` on PATH for builder or QA, no approval surface); every new assertion in check-stats / check-gemini-stats hand-traced as passing, no syntax errors found by reading. Per-field-max usage dedupe confirmed against a real transcript (each line of a message repeats an identical usage block). No Claude/Gemini double count; 66px / 367.5px arithmetic verified; alias targets all have bubble art.
+- MED the 7 checkers have not run -> **open**: SPEC D1-D8 left unticked; must run green before merge.
+- LOW Claude token span has no visible partial marker (tooltip only) -> **accepted**: tooltip states it; Gemini chip pattern can be added later.
+- LOW Gemini activity windowed at its own computed_at (up to 30 min old) can straddle local midnight vs Claude -> **accepted**: at most a one-day shift for minutes after midnight, documented.
+- LOW 14-day mtime cutoff vs 14 local dates across DST fall-back -> **fixed**: cutoff 15 days (`SCAN_CUTOFF_MS`).
+- LOW Gemini -> Claude tool grouping is a judgment call -> **accepted**: table in `GEMINI_TOOL_ALIASES`, disclosed in tooltip and README.
+Not tested by QA: any execution, Übersicht render and measured card height, row wrapping at 12.5px, server-monitor position.
