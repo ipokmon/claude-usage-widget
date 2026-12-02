@@ -128,8 +128,10 @@ widget still shows green. Widen `ALLOWED_HOSTS` only for a real Anthropic host.
 
 ## Git workflow
 
-Ivan granted standing permission (2026-07-28) to push and open PRs without
-asking each time. `gh` is authed as `ipokmon`; pushes use the macOS keychain.
+Ivan granted standing permission (2026-07-28, extended 2026-12-01) to push and
+open, merge, or close PRs without asking each time once the §10 gate and QA
+pass (always report repo, branch, and SHA/PR URL). `gh` is authed as `ipokmon`;
+pushes use the macOS keychain.
 
 **Straight to main** — small, self-contained changes you have actually
 verified: a colour or position tweak, a prop tuned and screenshotted, a doc
@@ -139,7 +141,8 @@ report the SHA.
 **Branch + PR** — anything larger: multi-file refactors, changes to the poller
 or data layer, anything touching `config/` or secrets handling, new
 dependencies, or a change you could not verify end-to-end. Branch, push, open
-the PR with `gh pr create`, and hand back the URL.
+the PR with `gh pr create`, merge once the §10 gate and QA pass, and report the
+URL and merge SHA.
 
 The dividing line is **verifiability, not line count**. A 200-line prop
 regeneration you screenshotted is small; a 5-line change to `poll.mjs` error
@@ -149,7 +152,6 @@ Still ask first, every time, regardless of size:
 
 - force-pushing or rewriting history (`--force`, `rebase`, `filter-branch`)
 - deleting anything remote — branches, the repo
-- merging or closing a PR
 - making the repo public, or anything that changes its visibility
 - committing when `git status` shows changes you did not make
 
