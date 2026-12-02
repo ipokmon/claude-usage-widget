@@ -43,7 +43,9 @@ const {
   capFor,
   activityFor,
   advanceWindow,
+  advanceSessionWindow,
   anchoredTotals,
+  sessionAnchoredTotals,
   geminiWindow,
   geminiPace,
   readResetAnchors,
@@ -181,6 +183,61 @@ try {
   check("rolling and anchored differ on the same data", windowTotals(aEntries, NOW, WINDOW_5H_MS).turns === 3 && at.turns === 2);
   check("geminiWindow: no anchor -> rolling", geminiWindow(aEntries, NOW, WINDOW_5H_MS, null).mode === "rolling");
   check("geminiWindow: anchor -> anchored", geminiWindow(aEntries, NOW, WINDOW_5H_MS, anchor5).mode === "anchored");
+
+  console.log("session-triggered 5h window");
+  // Anchor ended 15h ago (e.g. 05:34Z); idle for 10h22m, then first call at -4h38m (15:56Z).
+  // Fixed-period advanceWindow would have rolled over 38m ago (-5h..0h); session-triggered stays
+  // in [firstCall, firstCall + 5h) until 22m from now!
+  const prevReset = NOW - 15 * H;
+  const firstCall = NOW - 4 * H - 38 * 60 * 1000;
+  const sEntries = [
+    [prevReset - 30 * 60 * 1000, 50, 0, 5], // before anchor: excluded
+    [firstCall, 1000, 500, 100],
+    [NOW - 10 * 60 * 1000, 2000, 1000, 200],
+  ];
+  const sw = sessionAnchoredTotals(sEntries, NOW, WINDOW_5H_MS, iso(prevReset));
+  const fullIso = (ms) => new Date(ms).toISOString();
+  check(
+    "idle gap shifts 5h start to first call after previous reset",
+    sw?.mode === "anchored" &&
+      sw.window_start === fullIso(firstCall) &&
+      sw.resets_at === fullIso(firstCall + 5 * H) &&
+      sw.turns === 2 &&
+      sw.total_tokens === 4800,
+    JSON.stringify(sw),
+  );
+  // Once firstCall + 5h passes with no new call, the window is idle (0 usage, null bounds).
+  const swIdle = sessionAnchoredTotals(sEntries, firstCall + 5 * H + 1000, WINDOW_5H_MS, iso(prevReset));
+  check(
+    "after 5h window ends with no new call, state is idle (0 turns, null resets_at)",
+    swIdle?.mode === "anchored" && swIdle.turns === 0 && swIdle.total_tokens === 0 && swIdle.window_start === null && swIdle.resets_at === null,
+    JSON.stringify(swIdle),
+  );
+  // A subsequent call starts the next 5h window at that call's timestamp.
+  const nextCall = firstCall + 5 * H + 5 * 60 * 1000;
+  const sEntries2 = [...sEntries, [nextCall, 300, 0, 30]];
+  const swNext = sessionAnchoredTotals(sEntries2, nextCall + 60 * 1000, WINDOW_5H_MS, iso(prevReset));
+  check(
+    "next call after idle starts a fresh 5h window",
+    swNext?.window_start === fullIso(nextCall) && swNext.resets_at === fullIso(nextCall + 5 * H) && swNext.turns === 1 && swNext.total_tokens === 330,
+    JSON.stringify(swNext),
+  );
+  // Dated reply with unusable counts (in callTimestamps, not in entries) still starts the 5h window.
+  const swReply = sessionAnchoredTotals(sEntries, nextCall + 60 * 1000, WINDOW_5H_MS, iso(prevReset), [nextCall], [...sEntries.map((e) => e[0]), nextCall]);
+  check(
+    "dated reply without valid counts still starts 5h session window and counts incomplete",
+    swReply?.window_start === fullIso(nextCall) && swReply.turns === 0 && swReply.incomplete === 1,
+    JSON.stringify(swReply),
+  );
+  // Future anchor behaves identically to fixed window until it passes.
+  const swFuture = advanceSessionWindow(iso(NOW + 2 * H), WINDOW_5H_MS, NOW, []);
+  check("future 5h anchor uses [anchor-5h, anchor)", swFuture?.idle === false && swFuture.resets_at === fullIso(NOW + 2 * H), JSON.stringify(swFuture));
+  // 5h uses session-triggered via geminiWindow; 7d stays fixed-period.
+  const gw5 = geminiWindow(sEntries, NOW, WINDOW_5H_MS, iso(prevReset));
+  check("geminiWindow(5h) is session-triggered", gw5.window_start === fullIso(firstCall), JSON.stringify(gw5));
+  const gw7 = geminiWindow(sEntries, NOW, WINDOW_7D_MS, iso(NOW + 2 * 24 * H));
+  check("geminiWindow(7d) stays fixed-period", gw7.resets_at === fullIso(NOW + 2 * 24 * H), JSON.stringify(gw7));
+  check("invalid anchor -> null", advanceSessionWindow("bad", WINDOW_5H_MS, NOW, []) === null);
 
   console.log("reset anchor config");
   const ra = readResetAnchors({ gemini: { reset_5h_at: "2026-12-02T05:34:00Z", reset_7d_at: null } });
@@ -436,8 +493,8 @@ try {
   check("anchors echoed in the block for audit", r.g.reset_anchors?.reset_5h_at === iso(NOW + 30 * 60 * 1000), JSON.stringify(r.g.reset_anchors));
   r = run(NOW + 31 * 60 * 1000);
   check(
-    "past the 5h reset: window rolls forward and usage restarts at 0",
-    r.g.w5h.turns === 0 && r.g.w5h.non_cache_tokens === 0 && r.g.est_5h.pct === 0 && r.g.w5h.resets_at === new Date(NOW + 5.5 * H).toISOString() && r.g.w7d.non_cache_tokens === 4415,
+    "past the 5h reset with no new call: idle (0 usage, null resets_at)",
+    r.g.w5h.turns === 0 && r.g.w5h.non_cache_tokens === 0 && r.g.est_5h.pct === 0 && r.g.w5h.resets_at === null && r.g.w7d.non_cache_tokens === 4415,
     JSON.stringify(r.g.w5h)
   );
   writeFileSync(CONFIG, JSON.stringify({ gemini: { reset_7d_at: "2026-12-09T00:00:00" } }));

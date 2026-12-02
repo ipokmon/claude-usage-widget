@@ -220,7 +220,7 @@ export function computeGemini(now = Date.now()) {
   // so on the row instead of rendering a short total as exact.
   const undated = incomplete - incompleteAt.length;
   const windowFor = (periodMs, anchor) => {
-    const w = geminiWindow(entries, now, periodMs, anchor, incompleteAt);
+    const w = geminiWindow(entries, now, periodMs, anchor, incompleteAt, replies);
     return { ...w, partial: missingFiles > 0 || undated > 0 || w.incomplete > 0 };
   };
   const w5h = windowFor(WINDOW_5H_MS, anchors.reset_5h_at);

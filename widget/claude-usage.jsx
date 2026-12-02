@@ -333,12 +333,20 @@ function geminiTitle(w, row, est, gemini) {
   const n = (x) => (typeof x === "number" ? x.toLocaleString("en-US") : "—");
   const anchored = w.mode === "anchored";
   const span = anchored
-    ? `current ${row.short} window (since ${fmtWhen(w.window_start)}, resets ${fmtWhen(w.resets_at)})`
+    ? w.window_start
+      ? `current ${row.short} window (since ${fmtWhen(w.window_start)}, resets ${fmtWhen(w.resets_at)})`
+      : `current ${row.short} window (idle, starts on next turn)`
     : `last ${row.span}`;
   const lines = [
     `Gemini, ${span}: ${n(w.non_cache_tokens)} non-cache tokens (input ${n(w.input_tokens)} + output ${n(w.output_tokens)}), plus ${n(w.cache_read_tokens)} cache reads; ${n(w.turns)} model turns.`,
   ];
-  if (anchored) lines.push("Window from the reset time set in config.json, stepped forward every period; not read from Google.");
+  if (anchored) {
+    lines.push(
+      row.key === "w5h"
+        ? "5h window starts on the first turn after the previous reset (seeded from config.json); not read from Google."
+        : "Window from the reset time set in config.json, stepped forward every period; not read from Google."
+    );
+  }
   if (w.rolloff_at) lines.push(`Oldest turn rolls off ${fmtWhen(w.rolloff_at)}.`);
   if (est?.status === "ok") {
     const capKind =

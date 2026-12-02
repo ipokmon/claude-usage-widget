@@ -270,10 +270,106 @@ export function anchoredTotals(entries, now, periodMs, anchorIso, incompleteAt =
   };
 }
 
-/** Anchored when an anchor is configured, else the rolling window. */
-export function geminiWindow(entries, now, periodMs, anchorIso, incompleteAt = []) {
+/**
+ * Session-triggered 5h window containing `nowMs`: starting from `anchorIso`
+ * (the end of a known 5h window), once `nowMs >= anchor` each subsequent
+ * window begins on the first call timestamp >= the previous window's end and
+ * lasts `periodMs`. If no call has occurred since the last window ended,
+ * returns `idle: true` with null bounds (0 usage, no active reset countdown).
+ * If `nowMs < anchor`, returns `[anchor - periodMs, anchor)`.
+ *
+ * @param {string} anchorIso
+ * @param {number} periodMs
+ * @param {number} nowMs
+ * @param {number[]} callTimestamps
+ * @returns {{ start_ms: number|null, end_ms: number|null, window_start: string|null, resets_at: string|null, idle: boolean } | null}
+ */
+export function advanceSessionWindow(anchorIso, periodMs, nowMs, callTimestamps = []) {
+  const anchor = parseAnchor(anchorIso);
+  if (Number.isNaN(anchor) || !Number.isInteger(periodMs) || periodMs <= 0 || !Number.isFinite(nowMs)) return null;
+  if (nowMs < anchor) {
+    const startMs = anchor - periodMs;
+    return {
+      start_ms: startMs,
+      end_ms: anchor,
+      window_start: new Date(startMs).toISOString(),
+      resets_at: new Date(anchor).toISOString(),
+      idle: false,
+    };
+  }
+  const calls = (Array.isArray(callTimestamps) ? callTimestamps : [])
+    .filter((ts) => Number.isFinite(ts) && ts >= anchor && ts <= nowMs)
+    .sort((a, b) => a - b);
+  let cursor = anchor;
+  let i = 0;
+  while (i < calls.length) {
+    while (i < calls.length && calls[i] < cursor) i += 1;
+    if (i >= calls.length) break;
+    const startMs = calls[i];
+    const endMs = startMs + periodMs;
+    if (nowMs < endMs) {
+      return {
+        start_ms: startMs,
+        end_ms: endMs,
+        window_start: new Date(startMs).toISOString(),
+        resets_at: new Date(endMs).toISOString(),
+        idle: false,
+      };
+    }
+    cursor = endMs;
+  }
+  return { start_ms: null, end_ms: null, window_start: null, resets_at: null, idle: true };
+}
+
+/**
+ * Totals for a session-triggered anchored window (5h). Returns 0s with null
+ * window_start/resets_at while idle between windows.
+ *
+ * @returns {object|null} null when the anchor is unusable
+ */
+export function sessionAnchoredTotals(entries, now, periodMs, anchorIso, incompleteAt = [], callTimestamps = null) {
+  const calls = callTimestamps ?? entries.map((e) => e[0]);
+  const win = advanceSessionWindow(anchorIso, periodMs, now, calls);
+  if (!win) return null;
+  if (win.idle) {
+    return {
+      mode: "anchored",
+      input_tokens: 0,
+      cache_read_tokens: 0,
+      output_tokens: 0,
+      total_tokens: 0,
+      non_cache_tokens: 0,
+      turns: 0,
+      incomplete: 0,
+      oldest_at: null,
+      rolloff_at: null,
+      window_start: null,
+      resets_at: null,
+      window_ms: periodMs,
+    };
+  }
+  const { oldest, ...sums } = sumEntries(entries, incompleteAt, (ts) => ts >= win.start_ms && ts <= now);
+  return {
+    mode: "anchored",
+    ...sums,
+    oldest_at: isoOrNull(oldest),
+    rolloff_at: null,
+    window_start: win.window_start,
+    resets_at: win.resets_at,
+    window_ms: periodMs,
+  };
+}
+
+/**
+ * Anchored when an anchor is configured (session-triggered for 5h, fixed
+ * period for 7d), else the rolling window.
+ */
+export function geminiWindow(entries, now, periodMs, anchorIso, incompleteAt = [], callTimestamps = null) {
   if (anchorIso) {
-    const w = anchoredTotals(entries, now, periodMs, anchorIso, incompleteAt);
+    const w =
+      periodMs === WINDOW_5H_MS
+        ? sessionAnchoredTotals(entries, now, periodMs, anchorIso, incompleteAt, callTimestamps)
+        : anchoredTotals(entries, now, periodMs, anchorIso, incompleteAt);
     if (w) return w;
   }
   return windowTotals(entries, now, periodMs, incompleteAt);
