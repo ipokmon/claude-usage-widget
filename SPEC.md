@@ -114,11 +114,11 @@ Boxes are ticked only once the checker asserting them has run green. D1-D7 are
 built and asserted by `check-stats.mjs` / `check-gemini-stats.mjs`, but the
 build session could not execute node (see D8), so none is ticked yet.
 
-- [ ] D1: title `AI Usage`; Claude bars labelled `Claude 5h` / `Claude 7d` (widget-side, cache label is the fallback).
-- [ ] D2: `.cw-metrics` holds Claude 5h, Claude 7d + pace, Gemini 5h, Gemini 7d; stats strip below them, above the room.
-- [ ] D3: every bar row ends in `.cw-val` (margin-left auto): tokens, then a fixed-width right-aligned `.cw-metric-pct`; no estimate is `—`, never 0%.
-- [ ] D4: `stats.json` `claude_tokens.{w5h,w7d}`: input + output per reply, per-field max across a reply's lines, once across files, synthetic skipped, missing usage -> `incomplete` + `partial` (never 0); window older than the record -> `partial`. Index v2.
-- [ ] D5: `gemini.activity`: active dates (14 local dates), raw tool counts (7), hourly turns (14), `first_complete_day`, `partial`. Scanner mtime cutoff 7d -> 15d (14 local dates + DST margin); token windows and est_5h/est_7d unchanged.
-- [ ] D6: streak / top tool / peak hour combine Claude + fresh Gemini activity; `providers` records which; streak `capped` also when the run stops on a day Gemini did not scan; Claude tokens never mix providers.
-- [ ] D7: Gemini section 66px (9 stack gap + 24 + 9 + 24); card 373.5px -> 367.5px; server-monitor `top` 378.5px -> 372.5px.
-- [ ] D8: all 7 `tools/check-*.mjs` pass (could not run: no `node` on this session's PATH and no approval surface).
+- [x] D1: title `AI Usage`; Claude bars labelled `Claude 5h` / `Claude 7d` (widget-side, cache label is the fallback).
+- [x] D2: `.cw-metrics` holds Claude 5h, Claude 7d + pace, Gemini 5h, Gemini 7d; stats strip below them, above the room.
+- [x] D3: every bar row ends in `.cw-val` (margin-left auto): tokens, then a fixed-width right-aligned `.cw-metric-pct`; no estimate is `—`, never 0%.
+- [x] D4: `stats.json` `claude_tokens.{w5h,w7d}`: input + output per reply, per-field max across a reply's lines, once across files, synthetic skipped, missing usage -> `incomplete` + `partial` (never 0); window older than the record -> `partial`. Index v2.
+- [x] D5: `gemini.activity`: active dates (14 local dates), raw tool counts (7), hourly turns (14), `first_complete_day`, `partial`. Scanner mtime cutoff 7d -> 15d (14 local dates + DST margin); token windows and est_5h/est_7d unchanged.
+- [x] D6: streak / top tool / peak hour combine Claude + fresh Gemini activity; `providers` records which; streak `capped` also when the run stops on a day Gemini did not scan; Claude tokens never mix providers.
+- [x] D7: Gemini section 66px (9 stack gap + 24 + 9 + 24); card 373.5px -> 367.5px; server-monitor `top` 378.5px -> 372.5px.
+- [x] D8: all 7 `tools/check-*.mjs` pass.
