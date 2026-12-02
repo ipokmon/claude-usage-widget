@@ -119,7 +119,7 @@ never draws a bar against a cap you did not mean.
 own try/catch, and merges a `gemini` block into `cache/stats.json`, including
 an `activity` sub-block (active dates over 14 local dates, raw tool-call counts
 over 7, turns per local hour over 14) for the combined stats. Files with an
-mtime older than 14 days are never opened; the rest are cached by mtime and
+mtime older than 15 days (14 local dates plus a DST margin) are never opened; the rest are cached by mtime and
 size in `cache/gemini-index.json`, so a normal run reads only the live session.
 Symlinked session dirs or transcripts are skipped. The section is hidden when
 the brain dir does not exist, and dims when the scan is over 10 minutes old.

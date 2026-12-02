@@ -19,9 +19,13 @@ const HOUR_MS = 3600 * 1000;
 export const WINDOW_5H_MS = 5 * HOUR_MS;
 export const WINDOW_7D_MS = 7 * 24 * HOUR_MS;
 
-/** The longest combined-stat window (peak hour); also the scanner's mtime cutoff. */
+/** The longest combined-stat window (peak hour, in local dates). */
 export const ACTIVITY_WINDOW_DAYS = PEAK_HOUR_WINDOW_DAYS;
-export const WINDOW_14D_MS = ACTIVITY_WINDOW_DAYS * 24 * HOUR_MS;
+/**
+ * The scanner's mtime cutoff: one day wider than the 14 local dates, because
+ * across a DST fall-back those dates can span slightly more than 14 x 24h.
+ */
+export const SCAN_CUTOFF_MS = (ACTIVITY_WINDOW_DAYS + 1) * 24 * HOUR_MS;
 
 /** Token fields a calibration may measure against. */
 export const TOKEN_BASES = [

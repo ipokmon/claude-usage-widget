@@ -12,8 +12,8 @@
 // user cap from config.json or a default reference cap, and is labelled EST.
 //
 // COST: launchd ticks every 60s, so this must be cheap on battery. Files whose
-// mtime is older than 14 days cannot hold a call inside any window (7d tokens,
-// 14d peak hour) and are never opened. The rest are parsed once and kept in cache/gemini-index.json
+// mtime is older than 15 days cannot hold a call inside any window (7d tokens,
+// 14 local dates for peak hour, plus a day of DST margin) and are never opened. The rest are parsed once and kept in cache/gemini-index.json
 // keyed by path, mtime and size; a normal run re-reads only the session file
 // being written, and a run with no live session reads no transcript at all.
 //
@@ -34,7 +34,7 @@ import {
   activityFor,
   WINDOW_5H_MS,
   WINDOW_7D_MS,
-  WINDOW_14D_MS,
+  SCAN_CUTOFF_MS,
 } from "./gemini-stats-lib.mjs";
 
 export const BRAIN_DIR =
@@ -94,7 +94,7 @@ export function listGeminiTranscripts(root, now) {
     }
     if (linked) symlinks += 1;
     if (!st || linked || !st.isFile()) continue;
-    if (st.mtimeMs <= now - WINDOW_14D_MS) {
+    if (st.mtimeMs <= now - SCAN_CUTOFF_MS) {
       skippedOld += 1;
       continue;
     }
