@@ -40,10 +40,26 @@ export const DEFAULT_TOKEN_BASIS = "non_cache_tokens";
 
 const isCount = (n) => typeof n === "number" && Number.isInteger(n) && n >= 0;
 
+const MODEL_SELECT_RE = /Model Selection`? from .*? to ([^\n.]+)/;
+
+/** Map Antigravity's model selection string to a short stable key. */
+export function normalizeGeminiModel(raw) {
+  if (typeof raw !== "string" || !raw.trim()) return "unknown";
+  const s = raw.toLowerCase();
+  if (s.includes("carbon")) return "carbon";
+  if (s.includes("hydrogen")) return "hydrogen";
+  if (s.includes("neon")) return "neon";
+  return "unknown";
+}
+
 /**
- * One transcript -> its model calls as compact [ts, input, cache_read, output]
+ * One transcript -> its model calls as compact [ts, input, cache_read, output, model]
  * tuples (compact because the index persists them). A corrupt line, usually a
  * half-written last line of a live session, is counted and skipped.
+ *
+ * `model` is tracked from `<USER_SETTINGS_CHANGE>` Model Selection lines in
+ * `USER_INPUT` entries (`""` before the first selection in a chunk so
+ * `mergeGeminiParts(parse(a), parse(b))` equals `parse(a + b)`).
  *
  * Also returns, for the combined streak / top tool / peak hour: `replies`, the
  * timestamp of every dated PLANNER_RESPONSE (a turn counts as activity even
@@ -56,7 +72,7 @@ const isCount = (n) => typeof n === "number" && Number.isInteger(n) && n >= 0;
  * (incomplete - incompleteAt.length) could be anywhere, so it flags both.
  *
  * @param {string} text
- * @returns {{ entries: number[][], replies: number[], tools: Array<[number, string]>, badLines: number, incomplete: number, incompleteAt: number[] }}
+ * @returns {{ entries: Array<Array<number|string>>, replies: number[], tools: Array<[number, string]>, badLines: number, incomplete: number, incompleteAt: number[], lastModel: string }}
  */
 export function parseGeminiTranscript(text) {
   const entries = [];
@@ -65,6 +81,7 @@ export function parseGeminiTranscript(text) {
   const incompleteAt = [];
   let badLines = 0;
   let incomplete = 0;
+  let currentModel = "";
   for (const line of text.split("\n")) {
     if (!line.trim()) continue;
     let e;
@@ -72,6 +89,11 @@ export function parseGeminiTranscript(text) {
       e = JSON.parse(line);
     } catch {
       badLines += 1;
+      continue;
+    }
+    if (e?.type === "USER_INPUT" && typeof e.content === "string") {
+      const m = MODEL_SELECT_RE.exec(e.content);
+      if (m) currentModel = normalizeGeminiModel(m[1]);
       continue;
     }
     if (e?.type !== "PLANNER_RESPONSE") continue;
@@ -88,24 +110,30 @@ export function parseGeminiTranscript(text) {
       if (!Number.isNaN(ts)) incompleteAt.push(ts);
       continue;
     }
-    entries.push([ts, inp, cr, out]);
+    entries.push([ts, inp, cr, out, currentModel]);
   }
-  return { entries, replies, tools, badLines, incomplete, incompleteAt };
+  return { entries, replies, tools, badLines, incomplete, incompleteAt, lastModel: currentModel };
 }
 
 /**
  * Two parses of consecutive pieces of one file -> the parse of both. Every
  * field is a list or a count, so concatenation and addition make this equal a
- * full parse (poller/jsonl-tail.mjs relies on that).
+ * full parse (poller/jsonl-tail.mjs relies on that). Entries in `b` parsed
+ * before `b`'s first model-selection line inherit `a.lastModel`.
  */
 export function mergeGeminiParts(a, b) {
+  const prior = a.lastModel || "";
+  const bEntries = prior
+    ? b.entries.map((e) => (e[4] ? e : [e[0], e[1], e[2], e[3], prior]))
+    : b.entries;
   return {
-    entries: [...a.entries, ...b.entries],
+    entries: [...a.entries, ...bEntries],
     replies: [...a.replies, ...b.replies],
     tools: [...a.tools, ...b.tools],
     badLines: a.badLines + b.badLines,
     incomplete: a.incomplete + b.incomplete,
     incompleteAt: [...(a.incompleteAt ?? []), ...(b.incompleteAt ?? [])],
+    lastModel: b.lastModel || prior,
   };
 }
 
@@ -155,20 +183,36 @@ export function activityFor(replies, tools, now) {
   };
 }
 
+function rawForBasis(inp, cr, out, basis) {
+  if (basis === "total_tokens") return inp + cr + out;
+  if (basis === "input_tokens") return inp;
+  if (basis === "output_tokens") return out;
+  if (basis === "cache_read_tokens") return cr;
+  return inp + out;
+}
+
 /** Sums of the entries `inWindow` accepts, plus how many unusable calls it holds. */
-function sumEntries(entries, incompleteAt, inWindow) {
+function sumEntries(entries, incompleteAt, inWindow, weightOpts = null) {
   let input = 0;
   let cacheRead = 0;
   let output = 0;
   let turns = 0;
   let oldest = null;
-  for (const [ts, inp, cr, out] of entries) {
+  let weighted = 0;
+  const weights = weightOpts?.model_weights ?? null;
+  const basis = weightOpts?.basis ?? DEFAULT_TOKEN_BASIS;
+  for (const [ts, inp, cr, out, model = ""] of entries) {
     if (!inWindow(ts)) continue;
     input += inp;
     cacheRead += cr;
     output += out;
     turns += 1;
     if (oldest === null || ts < oldest) oldest = ts;
+    if (weights) {
+      const m = model || "unknown";
+      const w = weights[m] ?? weights.unknown ?? 1;
+      weighted += rawForBasis(inp, cr, out, basis) * w;
+    }
   }
   let incomplete = 0;
   for (const ts of incompleteAt ?? []) if (inWindow(ts)) incomplete += 1;
@@ -178,6 +222,7 @@ function sumEntries(entries, incompleteAt, inWindow) {
     output_tokens: output,
     total_tokens: input + cacheRead + output,
     non_cache_tokens: input + output,
+    ...(weights ? { weighted_tokens: Math.round(weighted) } : {}),
     turns,
     incomplete,
     oldest,
@@ -197,9 +242,9 @@ const isoOrNull = (ms) => (ms === null ? null : new Date(ms).toISOString());
  * @param {number[][]} entries  [ts, input, cache_read, output]
  * @param {number[]} [incompleteAt]  timestamps of dated calls with unusable counts
  */
-export function windowTotals(entries, now, windowMs, incompleteAt = []) {
+export function windowTotals(entries, now, windowMs, incompleteAt = [], weightOpts = null) {
   const from = now - windowMs;
-  const { oldest, ...sums } = sumEntries(entries, incompleteAt, (ts) => ts > from && ts <= now);
+  const { oldest, ...sums } = sumEntries(entries, incompleteAt, (ts) => ts > from && ts <= now, weightOpts);
   return {
     mode: "rolling",
     ...sums,
@@ -255,10 +300,10 @@ export function advanceWindow(anchorIso, periodMs, nowMs) {
  *
  * @returns {object|null} null when the anchor is unusable
  */
-export function anchoredTotals(entries, now, periodMs, anchorIso, incompleteAt = []) {
+export function anchoredTotals(entries, now, periodMs, anchorIso, incompleteAt = [], weightOpts = null) {
   const win = advanceWindow(anchorIso, periodMs, now);
   if (!win) return null;
-  const { oldest, ...sums } = sumEntries(entries, incompleteAt, (ts) => ts >= win.start_ms && ts <= now);
+  const { oldest, ...sums } = sumEntries(entries, incompleteAt, (ts) => ts >= win.start_ms && ts <= now, weightOpts);
   return {
     mode: "anchored",
     ...sums,
@@ -327,7 +372,7 @@ export function advanceSessionWindow(anchorIso, periodMs, nowMs, callTimestamps 
  *
  * @returns {object|null} null when the anchor is unusable
  */
-export function sessionAnchoredTotals(entries, now, periodMs, anchorIso, incompleteAt = [], callTimestamps = null) {
+export function sessionAnchoredTotals(entries, now, periodMs, anchorIso, incompleteAt = [], callTimestamps = null, weightOpts = null) {
   const calls = callTimestamps ?? entries.map((e) => e[0]);
   const win = advanceSessionWindow(anchorIso, periodMs, now, calls);
   if (!win) return null;
@@ -339,6 +384,7 @@ export function sessionAnchoredTotals(entries, now, periodMs, anchorIso, incompl
       output_tokens: 0,
       total_tokens: 0,
       non_cache_tokens: 0,
+      ...(weightOpts?.model_weights ? { weighted_tokens: 0 } : {}),
       turns: 0,
       incomplete: 0,
       oldest_at: null,
@@ -348,7 +394,7 @@ export function sessionAnchoredTotals(entries, now, periodMs, anchorIso, incompl
       window_ms: periodMs,
     };
   }
-  const { oldest, ...sums } = sumEntries(entries, incompleteAt, (ts) => ts >= win.start_ms && ts <= now);
+  const { oldest, ...sums } = sumEntries(entries, incompleteAt, (ts) => ts >= win.start_ms && ts <= now, weightOpts);
   return {
     mode: "anchored",
     ...sums,
@@ -364,15 +410,15 @@ export function sessionAnchoredTotals(entries, now, periodMs, anchorIso, incompl
  * Anchored when an anchor is configured (session-triggered for 5h, fixed
  * period for 7d), else the rolling window.
  */
-export function geminiWindow(entries, now, periodMs, anchorIso, incompleteAt = [], callTimestamps = null) {
+export function geminiWindow(entries, now, periodMs, anchorIso, incompleteAt = [], callTimestamps = null, weightOpts = null) {
   if (anchorIso) {
     const w =
       periodMs === WINDOW_5H_MS
-        ? sessionAnchoredTotals(entries, now, periodMs, anchorIso, incompleteAt, callTimestamps)
-        : anchoredTotals(entries, now, periodMs, anchorIso, incompleteAt);
+        ? sessionAnchoredTotals(entries, now, periodMs, anchorIso, incompleteAt, callTimestamps, weightOpts)
+        : anchoredTotals(entries, now, periodMs, anchorIso, incompleteAt, weightOpts);
     if (w) return w;
   }
-  return windowTotals(entries, now, periodMs, incompleteAt);
+  return windowTotals(entries, now, periodMs, incompleteAt, weightOpts);
 }
 
 export const RESET_KEYS = ["reset_5h_at", "reset_7d_at"];
@@ -428,10 +474,24 @@ export function readCalibration(cfg) {
     else if (typeof v === "number" && Number.isFinite(v) && v > 0) caps[key] = v;
     else return { calibration: null, error: `config gemini.${key} must be a positive number` };
   }
-  if (caps.cap_5h_tokens === null && caps.cap_7d_tokens === null) {
+  let modelWeights = null;
+  if (g.model_weights !== undefined && g.model_weights !== null) {
+    if (typeof g.model_weights !== "object" || Array.isArray(g.model_weights)) {
+      return { calibration: null, error: "config gemini.model_weights must be an object" };
+    }
+    const parsed = {};
+    for (const [k, v] of Object.entries(g.model_weights)) {
+      if (typeof v !== "number" || !Number.isFinite(v) || v <= 0) {
+        return { calibration: null, error: `config gemini.model_weights.${k} must be a positive number` };
+      }
+      parsed[k] = v;
+    }
+    if (Object.keys(parsed).length > 0) modelWeights = parsed;
+  }
+  if (caps.cap_5h_tokens === null && caps.cap_7d_tokens === null && modelWeights === null) {
     return { calibration: null, error: null };
   }
-  return { calibration: { basis, ...caps }, error: null };
+  return { calibration: { basis, ...caps, ...(modelWeights ? { model_weights: modelWeights } : {}) }, error: null };
 }
 
 /**
@@ -458,9 +518,10 @@ export const DEFAULT_CAP_BASIS = "non_cache_tokens";
  */
 export function capFor(calibration, configError, key) {
   if (configError) return null;
+  const mw = calibration?.model_weights ?? null;
   const user = calibration?.[key];
   if (typeof user === "number" && user > 0) {
-    return { cap: user, basis: calibration.basis, source: "calibrated_est" };
+    return { cap: user, basis: calibration.basis, source: "calibrated_est", ...(mw ? { model_weights: mw } : {}) };
   }
   return { cap: DEFAULT_CAPS[key], basis: DEFAULT_CAP_BASIS, source: "default_est" };
 }
@@ -470,14 +531,14 @@ export function capFor(calibration, configError, key) {
  * can draw a fill from it. Not clamped: over 100 means the cap is wrong or
  * exceeded, and both are worth seeing.
  *
- * @param {{ cap: number, basis: string, source: string } | null} capInfo
+ * @param {{ cap: number, basis: string, source: string, model_weights?: Record<string, number> } | null} capInfo
  */
 export function estimateFor(totals, capInfo) {
   if (!totals || !capInfo || typeof capInfo.cap !== "number" || !(capInfo.cap > 0)) {
     return { status: "uncalibrated" };
   }
-  const { cap, basis, source } = capInfo;
-  const used = totals[basis];
+  const { cap, basis, source, model_weights: mw } = capInfo;
+  const used = mw && isCount(totals.weighted_tokens) ? totals.weighted_tokens : totals[basis];
   if (!isCount(used)) return { status: "uncalibrated" };
   return { status: "ok", pct: Math.round((used / cap) * 100), used, cap, basis, source };
 }

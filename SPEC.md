@@ -150,6 +150,7 @@ seam bytes) falls back to a full parse.
 - [x] A2: `stats.mjs` temp file is pid-unique (a manual run overlapping a launchd tick could collide), and the oldest-mtime scan no longer spreads one argument per transcript into `Math.min`.
 - [x] R6: `check-gemini-stats.mjs` / `check-stats.mjs` assert R1-R5, P1-P3, A1; all 7 `tools/check-*.mjs` pass.
 - [x] R7 (2026-12-02, supersedes back-to-back 5h stepping in R1/R2): `advanceSessionWindow` / `sessionAnchoredTotals` for `WINDOW_5H_MS` start each subsequent 5h window on the first dated `PLANNER_RESPONSE` timestamp >= the previous window's end (idle between windows = 0 usage, null `window_start`/`resets_at`). Confirmed against 2026-12-02 429 quota hit (`15:56:32Z` first call + 5h = `20:56:32Z`, matching `20:04:00Z + 52m32s`); 7d stays fixed-period `advanceWindow`.
+- [x] R8 (2026-12-02): `parseGeminiTranscript` tracks `<USER_SETTINGS_CHANGE>` Model Selection (`carbon`, `hydrogen`, `neon`, `unknown`) across `mergeGeminiParts` seams (index v4); optional `gemini.model_weights` in `config.json` computes `weighted_tokens` in `calibration.basis` units for `estimateFor`, accounting for Carbon vs Hydrogen quota weight differences.
 
 **Audit notes (no change needed).** Index JSON is already compact
 (`JSON.stringify` without indent). Claude token dedupe (per-id, per-field max,
