@@ -163,6 +163,10 @@ for (const [args, why] of [
   [["--gemini", "abc", "5"], "not a number"],
   [["--gemini", "5"], "missing weekly"],
   [["--gemini", "5", "6", "not-a-date"], "bad reset time"],
+  [["--gemini", "5", "6", "2026"], "a bare year as reset time"],
+  [["--gemini", "5", "6", "2026-12-01T18:00:00"], "a reset time with no zone"],
+  [["--gemini", "1e1", "5"], "exponent notation"],
+  [["--gemini", "0x10", "5"], "hex"],
 ]) {
   r = manual(args);
   check(`--gemini rejects ${why} without writing`, r.status !== 0 && readFileSync(CACHE, "utf8") === before, `exit ${r.status}`);

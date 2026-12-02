@@ -61,15 +61,19 @@ function fail(msg) {
 /** Strict 0-100 for Gemini: an out-of-range number is a typo, not a value to clamp. */
 function parseGeminiPct(raw, label) {
   const s = String(raw ?? "").replace("%", "").trim();
-  const n = Number(s);
-  if (s === "" || !Number.isFinite(n)) fail(`Gemini ${label}: "${raw}" is not a number.\n${GEMINI_USAGE}`);
+  // Plain decimals only: Number() would also take "1e1" or "0x10".
+  const n = /^-?\d+(\.\d+)?$/.test(s) ? Number(s) : NaN;
+  if (!Number.isFinite(n)) fail(`Gemini ${label}: "${raw}" is not a number.\n${GEMINI_USAGE}`);
   if (n < 0 || n > 100) fail(`Gemini ${label}: ${n} is outside 0-100.\n${GEMINI_USAGE}`);
   return Math.round(n);
 }
 
 function parseResetAt(raw, label) {
   if (raw === undefined || raw === "-" || raw === "") return null;
-  const t = Date.parse(raw);
+  // ISO 8601 date-time with an explicit zone; Date.parse alone accepts "2026"
+  // or "Dec 1", and a zoneless time would be read in local time.
+  const iso = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/;
+  const t = iso.test(raw) ? Date.parse(raw) : NaN;
   if (!Number.isFinite(t)) fail(`Gemini ${label} reset: "${raw}" is not an ISO 8601 time.\n${GEMINI_USAGE}`);
   return new Date(t).toISOString();
 }

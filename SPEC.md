@@ -41,7 +41,7 @@ Cache: optional top-level `gemini: { fetched_at, source: "manual", data: { sessi
 
 - [x] AC9: `poll.mjs` keeps an existing `gemini` block byte-for-byte on a successful poll and on a failed one, and adds none when absent. The block is re-read at write time in `writeCache` so an entry made mid-fetch survives.
 - [x] AC10: `manual-entry.mjs --gemini <5h%> <weekly%> [5h_resets_at] [weekly_resets_at]` writes the `gemini` block and leaves Claude `data`, `source`, `fetched_at` and `poll` unchanged; works with no cache file.
-- [x] AC11: `--gemini` rejects (exit 1, no write) a percentage outside 0-100 or non-numeric, a missing weekly value, or a reset time that is not ISO 8601. `-` leaves a reset time unknown (null).
+- [x] AC11: `--gemini` rejects (exit 1, no write) a percentage outside 0-100 or not a plain decimal (no `1e1`, `0x10`), a missing weekly value, or a reset time that is not an ISO 8601 date-time with a zone (`Z` or `+hh:mm`). `-` leaves a reset time unknown (null).
 - [x] AC12: Claude manual entry (args and piped stdin) behaves as before and keeps the `gemini` block. `manual-entry.mjs` still imports nothing from `lib.mjs`.
 - [x] AC13: the widget groups bars under **Claude** and **Gemini** subheads; Gemini ok bars (<70%) use `--gemini` blue, warn (>=70) and crit (>=90) are the shared colours.
 - [x] AC14: with `gemini` absent, null, without `data`, or with no percentage that is a finite number in 0-100, the Gemini section renders an **unsourced** chip plus the entry command and no percentage or fill. A single missing metric renders its row as unsourced with a dash.

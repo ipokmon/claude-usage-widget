@@ -767,7 +767,7 @@ export const render = ({ output }) => {
 
         <div className="cw-metrics">
           <div className="cw-provider" data-provider="claude">
-          <ProviderHead provider="claude" name="Claude" />
+            <ProviderHead provider="claude" name="Claude" />
           {!hasData && (
             <div className="cw-empty">
               {parseError
