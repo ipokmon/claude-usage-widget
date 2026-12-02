@@ -106,7 +106,7 @@ function readJson(path) {
 
 function writeJsonAtomic(path, obj) {
   mkdirSync(dirname(path), { recursive: true });
-  const tmp = `${path}.tmp`;
+  const tmp = `${path}.${process.pid}.tmp`; // a manual run may overlap a launchd tick
   writeFileSync(tmp, `${JSON.stringify(obj)}\n`, "utf8");
   renameSync(tmp, path);
 }
@@ -173,7 +173,9 @@ export function computeGemini(now = Date.now()) {
     badLines += f.badLines;
     incomplete += f.incomplete;
   }
-  const partial = missingFiles > 0;
+  // Either an unread file or a call whose counts were unusable means the sums
+  // undercount; say so on the row instead of rendering a short total as exact.
+  const partial = missingFiles > 0 || incomplete > 0;
   const w5h = { ...windowTotals(entries, now, WINDOW_5H_MS), partial };
   const w7d = { ...windowTotals(entries, now, WINDOW_7D_MS), partial };
   const errors = [configError, unreadable.length ? `${unreadable.length} transcript(s) unreadable` : null].filter(Boolean);

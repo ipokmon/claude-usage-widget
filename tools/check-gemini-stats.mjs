@@ -153,6 +153,15 @@ try {
   g = JSON.parse(readFileSync(STATS, "utf8")).gemini;
   check("appended file is re-read, the other is not", g.scanned.reparsed === 1 && g.w5h.turns === 2 && g.w5h.non_cache_tokens === 1115, JSON.stringify(g.scanned));
 
+  check("clean counts are not flagged partial", g.w5h.partial === false && g.w7d.partial === false, JSON.stringify(g.w5h));
+  const fileBad = session("bad", [JSON.stringify({ type: "PLANNER_RESPONSE", created_at: iso(NOW - H), input_tokens: 5, cache_read_tokens: null, output_tokens: 1 })]);
+  scan.runGeminiIfDue(NOW + 2500, { force: true });
+  g = JSON.parse(readFileSync(STATS, "utf8")).gemini;
+  check("a call with unusable counts flags both windows partial", g.w5h.partial === true && g.w7d.partial === true && g.scanned.incomplete === 1, JSON.stringify(g.scanned));
+  rmSync(dirname(dirname(dirname(fileBad))), { recursive: true });
+  scan.runGeminiIfDue(NOW + 2600, { force: true });
+  g = JSON.parse(readFileSync(STATS, "utf8")).gemini;
+
   const computedAt = g.computed_at;
   scan.runGeminiIfDue(NOW + 3000);
   g = JSON.parse(readFileSync(STATS, "utf8")).gemini;

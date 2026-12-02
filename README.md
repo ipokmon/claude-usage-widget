@@ -92,7 +92,8 @@ the brain dir does not exist, and dims when the scan is over 10 minutes old.
 `node tools/check-gemini-stats.mjs`.
 
 **Height.** The section adds exactly **48px** to the card uncalibrated, 58px
-with both caps, 53px with one (fixed CSS heights). Anything stacked under the
+with both caps, 53px with one (fixed CSS heights), and 0px when the section is
+hidden (no brain dir, or before the first scan). Anything stacked under the
 widget, e.g. `infra/server-monitor/widget/server-monitor.jsx` at `top: 306.5px`,
 moves down by that much: `354.5px` uncalibrated.
 

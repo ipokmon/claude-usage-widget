@@ -324,7 +324,7 @@ function geminiTitle(w, row, est, gemini) {
   if (est?.status === "ok") {
     lines.push(`EST: ${n(est.used)} ${est.basis.replace(/_/g, " ")} of your configured cap ${n(est.cap)}. Not a reading from Google.`);
   }
-  if (w.partial) lines.push("Partial: a transcript could not be read.");
+  if (w.partial) lines.push("Partial: a transcript could not be read, or a call had unusable token counts.");
   lines.push("From this Mac's Antigravity transcripts only.");
   if (gemini.last_error) lines.push(gemini.last_error);
   return lines.join("\n");
