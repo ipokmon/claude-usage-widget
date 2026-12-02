@@ -294,8 +294,8 @@ function StatsRow({ stats }) {
 // ---------------------------------------------------------------------------
 // Gemini rows. Token totals from this Mac's Antigravity transcripts, computed
 // by poller/gemini-stats.mjs into stats.json `gemini`. Never an account quota:
-// without a configured cap the rows show counts only, and a % is drawn only
-// against that user-set cap, chipped EST.
+// the % is against the user's cap or a default reference cap, always chipped
+// EST. Same bar geometry as the Claude rows (.cw-track / .cw-fill), blue fill.
 // ---------------------------------------------------------------------------
 
 /** Poller rescans every 2 minutes; well past that means it stopped. */
@@ -322,7 +322,13 @@ function geminiTitle(w, row, est, gemini) {
   ];
   if (w.rolloff_at) lines.push(`Oldest turn rolls off ${fmtWhen(w.rolloff_at)}.`);
   if (est?.status === "ok") {
-    lines.push(`EST: ${n(est.used)} ${est.basis.replace(/_/g, " ")} of your configured cap ${n(est.cap)}. Not a reading from Google.`);
+    const capKind =
+      est.source === "calibrated_est"
+        ? "your configured cap"
+        : "the default reference cap (set gemini caps in config.json to calibrate)";
+    lines.push(`EST: ${n(est.used)} ${est.basis.replace(/_/g, " ")} of ${capKind} ${n(est.cap)}. Not a reading from Google.`);
+  } else {
+    lines.push("No estimate yet: a config error (below) or a scan from before caps existed.");
   }
   if (w.partial) lines.push("Partial: a transcript could not be read, or a call had unusable token counts.");
   lines.push("From this Mac's Antigravity transcripts only.");
@@ -333,18 +339,21 @@ function geminiTitle(w, row, est, gemini) {
 function GeminiRow({ row, gemini }) {
   const w = gemini[row.key];
   const est = gemini[row.est];
-  const calibrated = est?.status === "ok";
-  const tok = fmtTokens(calibrated ? est.used : w?.non_cache_tokens);
+  const hasEst = est?.status === "ok";
+  const tok = fmtTokens(hasEst ? est.used : w?.non_cache_tokens);
   const turns = typeof w?.turns === "number" ? w.turns : null;
+  // The track is always drawn so the row height never depends on the cap
+  // state; only the fill needs an estimate. No estimate (config error) leaves
+  // an empty track and counts, never a 0% that would read as "unused".
   return (
     <div className="cw-gem-row" title={w ? geminiTitle(w, row, est, gemini) : "Gemini scan unavailable."}>
       <div className="cw-gem-top">
         <span className="cw-gem-label">{row.label}</span>
-        {calibrated && <span className="cw-gem-chip">est</span>}
+        <span className="cw-gem-chip">est</span>
         {w?.partial && <span className="cw-gem-chip">partial</span>}
-        {calibrated ? (
+        {hasEst ? (
           <span className="cw-gem-value">
-            {est.pct}%<span className="cw-gem-sub"> ({tok})</span>
+            {est.pct}%<span className="cw-gem-sub"> · {tok}</span>
           </span>
         ) : (
           <span className="cw-gem-value">
@@ -353,15 +362,16 @@ function GeminiRow({ row, gemini }) {
           </span>
         )}
       </div>
-      {calibrated && (
-        <div className="cw-gem-track">
+      <div className="cw-track">
+        {hasEst && (
           <div
-            className="cw-gem-fill"
+            className="cw-fill"
+            data-provider="gemini"
             data-level={levelFor(est.pct)}
             style={{ width: `${Math.max(0, Math.min(100, est.pct))}%` }}
           />
-        </div>
-      )}
+        )}
+      </div>
     </div>
   );
 }
@@ -980,13 +990,18 @@ const CSS = `
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 
-/* Gemini rows: a second provider, so cool blue rather than Claude's coral,
-   and quieter type than the Claude bars. Every height here is fixed, so the
-   section is exactly 48px uncalibrated (8 margin + 1 rule + 6 pad + 15 row +
-   3 gap + 15 row), 58px with both caps set, 53px with one: the server-monitor
-   widget below is positioned against these numbers. Change one, update README. */
+/* Gemini rows: a second provider, drawn with the Claude bar geometry
+   (.cw-track / .cw-fill, 5px) but a cool-blue fill so the two never read as
+   one series. warn/crit stay shared: 70% means the same thing on either.
+   Every height here is fixed and the track is always drawn, so the section
+   is exactly 72px in every state (8 margin + 1 rule + 6 pad + 24 row + 9 gap
+   + 24 row; row = 15 top + 4 gap + 5 track), 0px when hidden. The
+   server-monitor widget below is positioned against that number. Change one,
+   update README. */
+.cw-root[data-theme="light"] { --gemini: #4B8BF5; }
+.cw-root[data-theme="dark"]  { --gemini: #5B9BF8; }
 .cw-gem {
-  display: flex; flex-direction: column; gap: 3px;
+  display: flex; flex-direction: column; gap: 9px;
   margin: 8px 16px 0;
   border-top: 1px solid var(--track);
   padding-top: 6px;
@@ -995,26 +1010,26 @@ const CSS = `
 .cw-gem-top {
   display: flex; align-items: center; gap: 6px;
   height: 15px; line-height: 15px; overflow: hidden;
+  margin-bottom: 4px;
 }
-.cw-gem-label { font-size: 11.5px; font-weight: 500; color: var(--text-2); letter-spacing: -0.01em; }
+.cw-gem-label { font-size: 12.5px; font-weight: 500; letter-spacing: -0.01em; }
 .cw-gem-chip {
   font-size: 8.5px; font-weight: 600; letter-spacing: 0.05em; line-height: 11px;
   text-transform: uppercase;
-  color: #9DBBF5;
-  border: 1px solid rgba(127,168,245,0.45);
+  color: var(--gemini);
+  border: 1px solid var(--gemini);
   border-radius: 3px; padding: 0 3px;
+  opacity: 0.8;
 }
 .cw-gem-value {
   margin-left: auto;
-  font-size: 11.5px; font-weight: 600;
+  font-size: 12.5px; font-weight: 600;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
 .cw-gem-sub { font-weight: 400; color: var(--text-2); }
-.cw-gem-track { height: 3px; margin-top: 2px; border-radius: 2px; background: var(--track); overflow: hidden; }
-.cw-gem-fill { height: 100%; border-radius: 2px; background: #7FA8F5; }
-.cw-gem-fill[data-level="warn"] { background: #D9924A; }
-.cw-gem-fill[data-level="crit"] { background: #C4553F; }
+/* Specificity 0,3,0 beats the shared 0,2,0 warn/crit rules only at "ok". */
+.cw-fill[data-provider="gemini"][data-level="ok"] { background: var(--gemini); }
 
 .cw-empty { font-size: 12px; color: var(--text-2); line-height: 1.5; padding: 6px 0 2px; }
 .cw-empty-hint { display: block; font-size: 11px; opacity: 0.85; }

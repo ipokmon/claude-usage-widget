@@ -70,17 +70,28 @@ no Google credentials.
 | turns (`t`) | PLANNER_RESPONSE lines in the window |
 | window | `(now − 5h, now]` and `(now − 7d, now]`; the tooltip says when the oldest turn rolls off |
 
-Uncalibrated (default) the rows read `142k tok · 18t`, with no bar. To get an
-estimated %, add your own caps to `config/config.json`:
+Both rows are full bars with the Claude rows' geometry (5px `.cw-track` /
+`.cw-fill`), filled cool blue (`--gemini`: `#4B8BF5` light, `#5B9BF8` dark)
+below 70% and the shared amber/red at 70%+ / 90%+. Each is chipped **EST** and
+reads `50% · 5.0M`. The tooltip carries the full counts, turns, when the oldest
+turn rolls off, and which cap the % is against.
+
+Out of the box the % is against **default reference caps**: 10,000,000
+non-cache tokens for 5h and 50,000,000 for 7d (`DEFAULT_CAPS` in
+`poller/gemini-stats-lib.mjs`, `source: "default_est"`). They are round
+planning numbers, not Google's limits; Google publishes none. To calibrate,
+set your own caps in `config/config.json`:
 
 ```json
 "gemini": { "cap_5h_tokens": 2000000, "cap_7d_tokens": 20000000, "token_basis": "non_cache_tokens" }
 ```
 
-Each row with a cap then draws a blue bar chipped **EST** with `XX% (142k)`.
-The caps are yours, not Google's; a malformed cap is reported in the tooltip
-and the row falls back to counts. `token_basis` may be any of the five token
-fields above.
+A user cap overrides the default for its window (`source: "calibrated_est"`)
+and is measured in `token_basis` (any of the five token fields above); a window
+you leave unset keeps its default, always measured in `non_cache_tokens`. A
+malformed `gemini` block applies **no** cap at all: the rows show
+`142k tok · 18t` over an empty track and the error is in the tooltip, so a typo
+never draws a bar against a cap you did not mean.
 
 `poller/gemini-stats.mjs` runs from `poll.mjs` at most every 2 minutes, in its
 own try/catch, and merges a `gemini` block into `cache/stats.json`. Files with
@@ -91,11 +102,13 @@ the brain dir does not exist, and dims when the scan is over 10 minutes old.
 `CLAUDE_USAGE_GEMINI_BRAIN` overrides the dir (tests only). Checked by
 `node tools/check-gemini-stats.mjs`.
 
-**Height.** The section adds exactly **48px** to the card uncalibrated, 58px
-with both caps, 53px with one (fixed CSS heights), and 0px when the section is
-hidden (no brain dir, or before the first scan). Anything stacked under the
-widget, e.g. `infra/server-monitor/widget/server-monitor.jsx` at `top: 306.5px`,
-moves down by that much: `354.5px` uncalibrated.
+**Height.** The section adds exactly **72px** to the card in every state
+(8 margin + 1 rule + 6 pad + 24 row + 9 gap + 24 row, each row 15 text + 4 gap
++ 5 track; fixed CSS heights, and the track is drawn even with no estimate),
+and 0px when hidden (no brain dir, or before the first scan). The pre-Gemini
+card ended at 301.5px, so it now ends at 373.5px, and anything stacked under
+it, e.g. `infra/server-monitor/widget/server-monitor.jsx`, moves from
+`top: 306.5px` to `top: 378.5px`.
 
 ## Why Übersicht and not a native widget
 
@@ -623,7 +636,7 @@ tools/check-cat-rules.mjs  asserts the cat's movement rules against the CSS
 tools/check-sprite-coverage.mjs  asserts exactly one sprite is visible at all times
 tools/check-seasons.mjs    asserts each month's decoration is wired up in all four places
 tools/check-poll-cadence.mjs  asserts the poller's backoff, stale and held rules
-tools/check-gemini-stats.mjs  asserts Gemini windows, incremental scan, calibration, widget rows
+tools/check-gemini-stats.mjs  asserts Gemini windows, incremental scan, default/user caps, widget bars
 poller/gemini-stats.mjs    Antigravity transcript scanner -> stats.json `gemini`
 poller/gemini-stats-lib.mjs  pure window / calibration functions
 tools/install-launchd.sh   generates + loads the poll job for THIS checkout

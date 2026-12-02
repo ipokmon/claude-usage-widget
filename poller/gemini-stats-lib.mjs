@@ -6,7 +6,8 @@
 // SOURCE: Antigravity's local transcript.jsonl files. Each PLANNER_RESPONSE
 // line is one model call and carries its own token counts. These are this
 // Mac's Antigravity calls only, never an account-level quota reading; the
-// percentage exists only when the user configures a cap, and is labelled EST.
+// percentage is against a user cap or a default reference cap (DEFAULT_CAPS),
+// and is always labelled EST.
 //
 // Null-vs-zero: an entry with a missing or malformed count is skipped and
 // counted in `incomplete`, never summed as 0.
@@ -99,8 +100,8 @@ export function windowTotals(entries, now, windowMs) {
 }
 
 /**
- * Optional calibration from config.json's `gemini` block. Absent means
- * uncalibrated (counts only, no %). Present but malformed is an error, not a
+ * Optional calibration from config.json's `gemini` block. Absent means no
+ * user caps (capFor() then uses DEFAULT_CAPS). Present but malformed is an error, not a
  * silent default: a typo in a cap must not quietly render a different bar.
  *
  * @returns {{ calibration: { basis: string, cap_5h_tokens: number|null, cap_7d_tokens: number|null } | null, error: string|null }}
@@ -129,13 +130,49 @@ export function readCalibration(cfg) {
 }
 
 /**
- * Estimated % of a user-supplied cap. Uncalibrated returns no number at all,
- * so nothing downstream can draw a bar from it. Not clamped: over 100 means
- * the cap is wrong or exceeded, and both are worth seeing.
+ * Reference caps used when config.json sets none, so the bars render out of
+ * the box. They are round planning numbers, NOT Google's limits: Google
+ * publishes no token quota for Antigravity. Measured in non_cache_tokens
+ * (input + output) because that is the unit they were picked in, whatever
+ * token_basis a user configures for their own caps.
  */
-export function estimateFor(totals, cap, basis) {
-  if (!totals || typeof cap !== "number" || !(cap > 0)) return { status: "uncalibrated" };
+export const DEFAULT_CAPS = Object.freeze({ cap_5h_tokens: 10_000_000, cap_7d_tokens: 50_000_000 });
+export const DEFAULT_CAP_BASIS = "non_cache_tokens";
+
+/**
+ * The cap each window is measured against. A user cap wins per window and is
+ * tagged `calibrated_est`; a window with no user cap falls back to the default
+ * reference cap, tagged `default_est`. A config error yields no caps at all, so
+ * a typo shows counts plus the error rather than a bar against a cap the user
+ * did not mean.
+ *
+ * @param {{ basis: string, cap_5h_tokens: number|null, cap_7d_tokens: number|null } | null} calibration
+ * @param {string|null} configError
+ * @param {"cap_5h_tokens"|"cap_7d_tokens"} key
+ * @returns {{ cap: number, basis: string, source: "calibrated_est"|"default_est" } | null}
+ */
+export function capFor(calibration, configError, key) {
+  if (configError) return null;
+  const user = calibration?.[key];
+  if (typeof user === "number" && user > 0) {
+    return { cap: user, basis: calibration.basis, source: "calibrated_est" };
+  }
+  return { cap: DEFAULT_CAPS[key], basis: DEFAULT_CAP_BASIS, source: "default_est" };
+}
+
+/**
+ * Estimated % of a cap. No cap returns no number at all, so nothing downstream
+ * can draw a fill from it. Not clamped: over 100 means the cap is wrong or
+ * exceeded, and both are worth seeing.
+ *
+ * @param {{ cap: number, basis: string, source: string } | null} capInfo
+ */
+export function estimateFor(totals, capInfo) {
+  if (!totals || !capInfo || typeof capInfo.cap !== "number" || !(capInfo.cap > 0)) {
+    return { status: "uncalibrated" };
+  }
+  const { cap, basis, source } = capInfo;
   const used = totals[basis];
   if (!isCount(used)) return { status: "uncalibrated" };
-  return { status: "ok", pct: Math.round((used / cap) * 100), used, cap, basis };
+  return { status: "ok", pct: Math.round((used / cap) * 100), used, cap, basis, source };
 }
