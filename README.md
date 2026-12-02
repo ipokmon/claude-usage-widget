@@ -133,10 +133,12 @@ reset moment per window, ISO 8601 **with a timezone** (`Z` or `+hh:mm`):
 "gemini": { "reset_5h_at": "2026-12-02T05:34:00Z", "reset_7d_at": "2026-12-09T00:00:00Z" }
 ```
 
-`advanceWindow()` steps the anchor by exact 5h (18,000,000 ms) or 7d
-(604,800,000 ms) periods, forward or back, to the window holding now, so the
-anchor never needs updating and the window rolls over by itself: once
-`resets_at` passes, the next window starts and its total restarts at 0. The
+For 7d, `advanceWindow()` steps `reset_7d_at` by exact 7d (604,800,000 ms)
+periods, forward or back, to the window holding now. For 5h,
+`advanceSessionWindow()` uses `reset_5h_at` as a seed and starts each
+subsequent 5h (18,000,000 ms) window on the **first turn** after the previous
+window ended, matching Antigravity's session-triggered 5h quota (idle gaps
+between windows read 0 with no reset countdown until the next turn). The
 row then sums only `[window_start, now]`, shows `resets in …` like the Claude
 rows, and the 7d row gets a pace line from Claude's `paceFor` (est % over the
 elapsed fraction of the window; `pace_7d` in `stats.json`; `Pace: n/a` when the
@@ -144,9 +146,8 @@ window is `partial`, since it would project an undercount). A rolling window
 never resets, so it shows no reset and no pace. An anchor without a timezone,
 or unparseable, is a config error handled like a bad cap: no cap applied,
 windows stay rolling, error in the tooltip. **The anchors are your assertion,
-not a Google reading:** stepping assumes back-to-back fixed periods, so if
-Google's 5h window actually starts at your first call after a gap, a fixed 5h
-anchor will drift from it after any idle period and needs re-setting.
+not a Google reading:** if you only use Antigravity from this Mac, 5h stays
+aligned across idle gaps automatically.
 
 `poller/gemini-stats.mjs` runs from `poll.mjs` at most every 2 minutes, in its
 own try/catch, and merges a `gemini` block into `cache/stats.json`, including
