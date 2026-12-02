@@ -88,3 +88,15 @@ Round 1 on 98612f5: PASS WITH ISSUES, confidence medium. **Checkers not executed
 - LOW 14-day mtime cutoff vs 14 local dates across DST fall-back -> **fixed**: cutoff 15 days (`SCAN_CUTOFF_MS`).
 - LOW Gemini -> Claude tool grouping is a judgment call -> **accepted**: table in `GEMINI_TOOL_ALIASES`, disclosed in tooltip and README.
 Not tested by QA: any execution, Übersicht render and measured card height, row wrapping at 12.5px, server-monitor position.
+
+## 2026-12-01 | Gemini reset windows + 7d pace; incremental JSONL tailing for both scanners (build model: Opus 5.5; QA: Sonnet agent running qa-redteam.md, R2 as briefed, qa_tier.py and qa_record.py blocked by session permissions) | PASS WITH ISSUES
+
+Round 1 on 9d1815f (base 3509614): PASS WITH ISSUES, confidence medium. QA re-ran all 7 checkers (green). R1-R6, P1-P3, A1-A2 verified, by reading for the tail edge cases: offset/seam arithmetic, empty file, no-newline file, file ending at the offset, CRLF, UTF-8 split, and growth between stat and read. Builder mutation check: removing the seam comparison fails the rewrite-in-place test.
+- MED 64-byte seam + size/mtime hit cannot see an in-place edit that grows the file but only changes bytes more than 64B before the offset, or a same-size rewrite in the same mtime -> **accepted + documented** (README; transcripts are append-only; deleting the index forces a rebuild).
+- LOW pace projected from a `partial` window -> **fixed**: `geminiPace` returns `unknown` when partial, plus a test.
+- LOW pace against the uncalibrated default cap -> **accepted**: chipped EST, wording never claims a limit, tooltip names the cap kind.
+- LOW `On pace for ~0%` on an empty anchored window -> **accepted**: a true zero when not partial (partial now gives n/a).
+- LOW fixed-ms anchors drift from Google's real schedule across idle gaps -> **accepted**: SPEC assumption (1), README warning.
+- LOW `resets in` may be squeezed in the 15px no-wrap row next to est + partial chips -> **open**: check in the mirror.
+- LOW 0-byte, CRLF, multi-byte and stat/read-race cases unpinned -> **fixed** for 0-byte + CRLF (new test). Multi-byte was already pinned (QA missed it). The race is correct by reading and stays unpinned.
+Not tested by QA: real transcripts, Übersicht render and the measured 384.5px card, launchd end to end, its own fuzz fixtures (mktemp denied).

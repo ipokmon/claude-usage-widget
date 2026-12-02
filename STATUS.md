@@ -1,7 +1,7 @@
 # STATUS: claude-usage-widget
 
 **State:** shipped (live), main at 08b4e09 (battery mode)
-**Last session:** 2026-12-01 | **Last QA:** PASS WITH ISSUES (2026-10-20, issues fixed)
+**Last session:** 2026-12-01 | **Last QA:** PASS WITH ISSUES (2026-12-01, R2, gemini-reset-perf; fixed or accepted, one open: mirror check of row fit)
 
 ## Working (verified)
 - Live scrape, adaptive polling, two bars: 5-hour and weekly (all models). Verified via live poll + Übersicht mirror 2026-10-19.

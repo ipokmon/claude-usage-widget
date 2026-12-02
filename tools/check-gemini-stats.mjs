@@ -196,6 +196,7 @@ try {
   check("anchored 7d: 50% at half-time projects 100% via paceFor", gp?.status === "ok" && gp.projected_pct === 100, JSON.stringify(gp));
   check("rolling 7d has no pace (null, no line)", geminiPace({ mode: "rolling" }, { status: "ok", pct: 50 }, NOW) === null);
   check("no estimate -> pace unknown, not a projection from 0", geminiPace(w7a, { status: "uncalibrated" }, NOW)?.status === "unknown");
+  check("partial window -> pace unknown, not a projection of an undercount", geminiPace({ ...w7a, partial: true }, { status: "ok", pct: 50 }, NOW)?.status === "unknown");
   check("first day of the window -> too_early", geminiPace({ ...w7a, window_start: new Date(NOW - H).toISOString() }, { status: "ok", pct: 5 }, NOW)?.status === "too_early");
 
   // --- incremental tailing: pure parts ---------------------------------------
@@ -370,6 +371,14 @@ try {
   renameSync(`${fileT}.new`, fileT);
   r = run(NOW + 2480);
   check("rotated (new inode, grew): full parse, not an append", statSync(fileT).ino !== inoOld && r.g.scanned.reparsed === 1 && r.g.scanned.tailed === 0 && r.g.w5h.non_cache_tokens === 1120, JSON.stringify(r.g.scanned));
+  const fileU = session("u", []);
+  writeFileSync(fileU, ""); // 0 bytes: offset 0, empty seam
+  run(NOW + 2481);
+  appendFileSync(fileU, `${planner(NOW - 15 * 60 * 1000, 3, 0, 0, 1)}\r\n${planner(NOW - 14 * 60 * 1000, 3, 0, 0, 2)}\r\n`);
+  r = run(NOW + 2482);
+  check("0-byte file then CRLF lines: tailed, equals a full parse", r.g.scanned.tailed === 1 && r.g.scanned.reparsed === 0 && sameAsFull(fileU) && r.g.w5h.non_cache_tokens === 1126, JSON.stringify({ s: r.g.scanned, w: r.g.w5h.non_cache_tokens }));
+  rmSync(join(BRAIN, "u"), { recursive: true });
+  run(NOW + 2483);
   const longAgo = (NOW - 24 * H) / 1000;
   utimesSync(INDEX, longAgo, longAgo);
   r = run(NOW + 2490);

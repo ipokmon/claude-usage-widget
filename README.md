@@ -66,7 +66,11 @@ the bytes appended since the last scan are read and parsed, so a live
 multi-MB session costs kilobytes per scan. A different inode, a shrink, a
 same-size rewrite, or a changed 64-byte seam before the last read point forces
 a full re-parse instead. The tailed result is asserted equal to a full parse,
-dedupe and bad-line counts included (`poller/jsonl-tail.mjs`). `poll.mjs` calls
+dedupe and bad-line counts included (`poller/jsonl-tail.mjs`). Known limit: an
+in-place edit that grows the file but changes only bytes more than 64 bytes
+before the last read point, or a same-size rewrite within the same mtime, is
+not detected; transcripts are append-only, and deleting
+`cache/stats-index.json` / `cache/gemini-index.json` forces a rebuild. `poll.mjs` calls
 it at most every 10 minutes; `node poller/stats.mjs` forces a run. The formulas
 live in `poller/stats-lib.mjs` and are checked by `node tools/check-stats.mjs`.
 The rabbit also thinks about the top tool (same 7-day window): a small thought bubble drifts in
@@ -135,7 +139,8 @@ anchor never needs updating and the window rolls over by itself: once
 `resets_at` passes, the next window starts and its total restarts at 0. The
 row then sums only `[window_start, now]`, shows `resets in …` like the Claude
 rows, and the 7d row gets a pace line from Claude's `paceFor` (est % over the
-elapsed fraction of the window; `pace_7d` in `stats.json`). A rolling window
+elapsed fraction of the window; `pace_7d` in `stats.json`; `Pace: n/a` when the
+window is `partial`, since it would project an undercount). A rolling window
 never resets, so it shows no reset and no pace. An anchor without a timezone,
 or unparseable, is a config error handled like a bad cap: no cap applied,
 windows stay rolling, error in the tooltip. **The anchors are your assertion,

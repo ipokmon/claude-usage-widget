@@ -391,9 +391,12 @@ export function estimateFor(totals, capInfo) {
  * anchored window's own bounds. Null for a rolling window, which never resets
  * and so has no "by reset" to project to; the widget then draws no pace line.
  * No estimate (config error) passes pct null, which paceFor calls "unknown".
+ * A partial window is also "unknown": projecting a known undercount forward
+ * would print a confident, wrong number on a line that carries no chip.
  */
 export function geminiPace(w, est, now) {
   if (w?.mode !== "anchored") return null;
+  if (w.partial) return { status: "unknown" };
   return paceFor({
     pct: est?.status === "ok" ? est.pct : null,
     windowStart: w.window_start,
