@@ -69,3 +69,12 @@ Round 1 on 86ec76b: PASS WITH ISSUES. Window bounds, 7d mtime skip, stats.json w
 - LOW shared `stats.json.tmp` between a manual run and a launchd tick -> **fixed** (pid-suffixed tmp).
 - LOW failed scan keeps old totals with old computed_at -> **accepted**, widget dims after 10 min.
 Not tested by QA: real Antigravity transcripts (incl. possible duplicate PLANNER_RESPONSE lines across resumed sessions), rendered pixel heights in Übersicht.
+
+## 2026-12-01 | Gemini bars: default reference caps + Claude bar geometry (build model: Opus 5.5; QA: Sonnet agent running qa-redteam.md, R1 as briefed, qa_tier.py blocked by session permissions) | PASS WITH ISSUES
+
+Round 1 on aac0751: PASS WITH ISSUES. Cap default/override/error logic, null-vs-zero, 72px arithmetic, blue-vs-warn/crit specificity, no fragments / no `${` / generated blocks untouched all verified by reading.
+- LOW 72px check matched only the CSS comment -> **fixed**: checker now sums the real declarations and asserts the note agrees.
+- LOW STATUS/SPEC still described the superseded counts-only behaviour -> **fixed** (superseded notes).
+- LOW 10M/50M are invented denominators that can trigger warn/crit -> **accepted**: CEO-specified defaults, chipped EST, tooltip names "default reference cap", SPEC records the assumption.
+- LOW user cap in `total_tokens` beside a default `non_cache_tokens` window -> **accepted**: documented; tooltip names the basis.
+Not tested by QA: WebKit rendering in Übersicht, real transcripts, server-monitor.jsx position, `--gemini` contrast.

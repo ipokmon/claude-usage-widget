@@ -3,8 +3,9 @@
 // Asserts the Gemini token tracker: the pure window/calibration rules in
 // poller/gemini-stats-lib.mjs, the incremental scanner in
 // poller/gemini-stats.mjs against a scratch brain dir (symlinks, stale files,
-// corrupt lines, cache hits), and the widget's Gemini rows (no fragments,
-// balanced stylesheet, no % bar without a cap).
+// corrupt lines, cache hits), the default reference caps, and the widget's
+// Gemini bars (no fragments, balanced stylesheet, shared .cw-track geometry,
+// blue fill only at level ok, no fill without an estimate, 72px height note).
 //
 //   node tools/check-gemini-stats.mjs
 //
@@ -32,7 +33,7 @@ mkdirSync(process.env.CLAUDE_PROJECTS_DIR);
 const lib = await import("../poller/gemini-stats-lib.mjs");
 const scan = await import("../poller/gemini-stats.mjs");
 const { runStatsIfDue } = await import("../poller/stats.mjs");
-const { parseGeminiTranscript, windowTotals, readCalibration, estimateFor, WINDOW_5H_MS, WINDOW_7D_MS } = lib;
+const { parseGeminiTranscript, windowTotals, readCalibration, estimateFor, capFor, DEFAULT_CAPS, WINDOW_5H_MS, WINDOW_7D_MS } = lib;
 
 let failed = 0;
 function check(name, ok, detail = "") {
@@ -95,11 +96,27 @@ try {
   check("unknown basis is an error, not a default", readCalibration({ gemini: { cap_5h_tokens: 1, token_basis: "tokens" } }).error !== null);
   check("non-positive cap is an error", readCalibration({ gemini: { cap_5h_tokens: 0 } }).error !== null);
   check("string cap is an error", readCalibration({ gemini: { cap_7d_tokens: "1e6" } }).error !== null);
-  const est = estimateFor(w5, 6600, "non_cache_tokens");
-  check("calibrated estimate: 3300 of 6600 = 50%", est.status === "ok" && est.pct === 50 && est.used === 3300, JSON.stringify(est));
-  check("total_tokens basis uses cache reads too", estimateFor(w5, 8300, "total_tokens").pct === 100);
-  const unc = estimateFor(w5, null, "non_cache_tokens");
-  check("uncalibrated estimate carries no pct", unc.status === "uncalibrated" && !("pct" in unc), JSON.stringify(unc));
+  const userCap = (cap, basis = "non_cache_tokens") => ({ cap, basis, source: "calibrated_est" });
+  const est = estimateFor(w5, userCap(6600));
+  check("calibrated estimate: 3300 of 6600 = 50%", est.status === "ok" && est.pct === 50 && est.used === 3300 && est.source === "calibrated_est", JSON.stringify(est));
+  check("total_tokens basis uses cache reads too", estimateFor(w5, userCap(8300, "total_tokens")).pct === 100);
+  const unc = estimateFor(w5, null);
+  check("no cap -> estimate carries no pct", unc.status === "uncalibrated" && !("pct" in unc), JSON.stringify(unc));
+
+  // Default reference caps.
+  check("DEFAULT_CAPS are 10M (5h) and 50M (7d)", DEFAULT_CAPS.cap_5h_tokens === 10_000_000 && DEFAULT_CAPS.cap_7d_tokens === 50_000_000);
+  const d5 = capFor(null, null, "cap_5h_tokens");
+  check("no config -> default 5h cap, non_cache basis, default_est", d5?.cap === 10_000_000 && d5.basis === "non_cache_tokens" && d5.source === "default_est", JSON.stringify(d5));
+  check("no config -> default 7d cap 50M", capFor(null, null, "cap_7d_tokens")?.cap === 50_000_000);
+  const mixed = readCalibration({ gemini: { cap_5h_tokens: 2000, token_basis: "total_tokens" } }).calibration;
+  const m5 = capFor(mixed, null, "cap_5h_tokens");
+  const m7 = capFor(mixed, null, "cap_7d_tokens");
+  check("user cap overrides the default and keeps its basis", m5?.cap === 2000 && m5.basis === "total_tokens" && m5.source === "calibrated_est", JSON.stringify(m5));
+  check("window without a user cap still gets the default (in its own non_cache unit)", m7?.cap === 50_000_000 && m7.basis === "non_cache_tokens" && m7.source === "default_est", JSON.stringify(m7));
+  check("config error -> no cap at all (no bar against an unintended cap)", capFor(null, "bad", "cap_5h_tokens") === null);
+  const dEst = estimateFor({ non_cache_tokens: 5_000_000 }, d5);
+  check("5.0M of default 10M = 50%, tagged default_est", dEst.pct === 50 && dEst.source === "default_est", JSON.stringify(dEst));
+  check("over-cap is not clamped", estimateFor({ non_cache_tokens: 15_000_000 }, d5).pct === 150);
 
   // --- scanner: symlinks, stale files, corrupt lines, cache hits ---------------
   console.log("scanner");
@@ -137,7 +154,8 @@ try {
   check("first run parses both files", g.scanned.reparsed === 2, g.scanned.reparsed);
   check("5h: only session a's recent call (no double count via links)", g.w5h.turns === 1 && g.w5h.non_cache_tokens === 1100 && g.w5h.total_tokens === 1600, JSON.stringify(g.w5h));
   check("7d: a + e, 30-day-old call excluded", g.w7d.turns === 2 && g.w7d.non_cache_tokens === 4400, JSON.stringify(g.w7d));
-  check("uncalibrated: est has no pct", g.est_5h.status === "uncalibrated" && g.est_7d.status === "uncalibrated" && g.calibration === null, JSON.stringify(g.est_5h));
+  check("no config: both windows estimated against default caps", g.calibration === null && g.est_5h.status === "ok" && g.est_5h.source === "default_est" && g.est_5h.cap === 10_000_000 && g.est_7d.source === "default_est" && g.est_7d.cap === 50_000_000, JSON.stringify(g.est_5h));
+  check("default 5h estimate: 1100 of 10M rounds to 0%", g.est_5h.pct === 0 && g.est_5h.used === 1100, JSON.stringify(g.est_5h));
 
   // Cache hit: make the unchanged file unreadable. A run that tried to read it
   // would report it unreadable; a cache hit never notices.
@@ -171,12 +189,12 @@ try {
   writeFileSync(CONFIG, JSON.stringify({ sessionCookie: "x", gemini: { cap_5h_tokens: 2230, cap_7d_tokens: 100000 } }));
   scan.runGeminiIfDue(NOW + 4000, { force: true });
   g = JSON.parse(readFileSync(STATS, "utf8")).gemini;
-  check("calibrated 5h: 1115 of 2230 = 50%", g.est_5h.status === "ok" && g.est_5h.pct === 50, JSON.stringify(g.est_5h));
-  check("calibrated 7d: 4415 of 100000 = 4%", g.est_7d.status === "ok" && g.est_7d.pct === 4, JSON.stringify(g.est_7d));
+  check("calibrated 5h: 1115 of 2230 = 50%", g.est_5h.status === "ok" && g.est_5h.pct === 50 && g.est_5h.source === "calibrated_est", JSON.stringify(g.est_5h));
+  check("calibrated 7d: 4415 of 100000 = 4%", g.est_7d.status === "ok" && g.est_7d.pct === 4 && g.est_7d.source === "calibrated_est", JSON.stringify(g.est_7d));
   writeFileSync(CONFIG, JSON.stringify({ gemini: { cap_5h_tokens: -1 } }));
   scan.runGeminiIfDue(NOW + 5000, { force: true });
   g = JSON.parse(readFileSync(STATS, "utf8")).gemini;
-  check("bad cap: uncalibrated and the error is surfaced", g.est_5h.status === "uncalibrated" && /cap_5h_tokens/.test(g.last_error ?? ""), g.last_error);
+  check("bad cap: no estimate (no default fallback) and the error is surfaced", g.est_5h.status === "uncalibrated" && g.est_7d.status === "uncalibrated" && /cap_5h_tokens/.test(g.last_error ?? ""), g.last_error);
   rmSync(CONFIG);
 
   // stats.mjs rewriting stats.json must not drop the gemini block.
@@ -197,11 +215,33 @@ try {
   const css = src.slice(src.indexOf("const CSS = `") + 13);
   const cssBody = css.slice(0, css.indexOf("`"));
   check("no ${ inside the stylesheet", !cssBody.includes("${"));
-  check("stylesheet defines the Gemini rows", cssBody.includes(".cw-gem-fill") && cssBody.includes(".cw-gem-chip"));
+  check("stylesheet defines the Gemini rows", cssBody.includes(".cw-gem-chip") && cssBody.includes(".cw-gem-top"));
+  check("--gemini is #4B8BF5 light / #5B9BF8 dark", /\.cw-root\[data-theme="light"\] \{ --gemini: #4B8BF5; \}/.test(cssBody) && /\.cw-root\[data-theme="dark"\]\s+\{ --gemini: #5B9BF8; \}/.test(cssBody));
+  check("blue only at level ok, so shared warn/crit still win", /\.cw-fill\[data-provider="gemini"\]\[data-level="ok"\] \{ background: var\(--gemini\); \}/.test(cssBody) && !/\.cw-fill\[data-provider="gemini"\] \{/.test(cssBody));
+  check("old 3px Gemini track removed", !cssBody.includes("cw-gem-track") && !cssBody.includes("cw-gem-fill"));
   const comp = src.slice(src.indexOf("function GeminiRow"), src.indexOf("function GeminiSection"));
-  check("% bar is drawn only when calibrated", /\{calibrated && \(\s*<div className="cw-gem-track">/.test(comp) && comp.split("cw-gem-track").length === 2);
-  check("EST chip only when calibrated", /\{calibrated && <span className="cw-gem-chip">est<\/span>\}/.test(comp));
-  check("uncalibrated shows tok and turns", /tok · \{turns \?\? "—"\}t/.test(comp));
+  check("row reuses the Claude .cw-track, drawn unconditionally", /<\/div>\s*<div className="cw-track">/.test(comp) && comp.split('className="cw-track"').length === 2);
+  check("fill drawn only with an estimate, as .cw-fill data-provider=gemini", /\{hasEst && \(\s*<div\s+className="cw-fill"\s+data-provider="gemini"/.test(comp));
+  check("EST chip on every Gemini row", /<span className="cw-gem-label">\{row\.label\}<\/span>\s*<span className="cw-gem-chip">est<\/span>/.test(comp));
+  check("estimated value reads 'XX% · tok'", /\{est\.pct\}%<span className="cw-gem-sub"> · \{tok\}<\/span>/.test(comp));
+  check("no-estimate fallback shows tok and turns", /tok · \{turns \?\? "—"\}t/.test(comp));
+  check("tooltip distinguishes default vs configured cap", src.includes('est.source === "calibrated_est"') && src.includes("default reference cap"));
+  check("section hidden when brain dir absent", /if \(!gemini \|\| gemini\.status === "no_source"\) return null;/.test(src));
+  // Sum the real declarations, not the comment: margin-top + border + padding +
+  // 2 rows (top height + its margin-bottom + track) + 1 gap.
+  const rule = (sel) => {
+    const at = cssBody.indexOf(`\n${sel} {`);
+    return at < 0 ? "" : cssBody.slice(at, cssBody.indexOf("}", at));
+  };
+  const px = (body, re) => Number(body.match(re)?.[1] ?? NaN);
+  const gem = rule(".cw-gem");
+  const top = rule(".cw-gem-top");
+  const track = rule(".cw-track");
+  const rowPx = px(top, /[^-]height:\s*(\d+)px/) + px(top, /margin-bottom:\s*(\d+)px/) + px(track, /height:\s*(\d+)px/);
+  const sectionPx = px(gem, /margin:\s*(\d+)px/) + px(gem, /border-top:\s*(\d+)px/) + px(gem, /padding-top:\s*(\d+)px/) + 2 * rowPx + px(gem, /gap:\s*(\d+)px/);
+  check("CSS declarations sum to a 24px row and a 72px section", rowPx === 24 && sectionPx === 72, `row ${rowPx}, section ${sectionPx}`);
+  const heightNote = cssBody.match(/section\s+is exactly (\d+)px/);
+  check("stylesheet height note agrees with the CSS sum", Number(heightNote?.[1]) === sectionPx, heightNote?.[0]);
   for (const tag of ["SPRITES", "CAT", "PROPS", "TOOLS"]) {
     const block = src.slice(src.indexOf(`/* ${tag}:BEGIN */`), src.indexOf(`/* ${tag}:END */`));
     check(`Gemini code outside the ${tag} block`, !/gem/i.test(block.replace(/data:image[^"]*/g, "")));

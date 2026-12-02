@@ -6,8 +6,8 @@
 // picks it up with no extra command.
 //
 // SCOPE: <brain>/*/.system_generated/logs/transcript.jsonl on this Mac only.
-// No network, no Google credentials. Not an account quota: the % appears only
-// when the user sets a cap in config.json, and is labelled EST.
+// No network, no Google credentials. Not an account quota: the % is against a
+// user cap from config.json or a default reference cap, and is labelled EST.
 //
 // COST: launchd ticks every 60s, so this must be cheap on battery. Files whose
 // mtime is older than 7 days cannot hold a call inside either window and are
@@ -28,6 +28,7 @@ import {
   windowTotals,
   readCalibration,
   estimateFor,
+  capFor,
   WINDOW_5H_MS,
   WINDOW_7D_MS,
 } from "./gemini-stats-lib.mjs";
@@ -185,8 +186,8 @@ export function computeGemini(now = Date.now()) {
     status: "ok",
     w5h,
     w7d,
-    est_5h: estimateFor(w5h, calibration?.cap_5h_tokens, calibration?.basis),
-    est_7d: estimateFor(w7d, calibration?.cap_7d_tokens, calibration?.basis),
+    est_5h: estimateFor(w5h, capFor(calibration, configError, "cap_5h_tokens")),
+    est_7d: estimateFor(w7d, capFor(calibration, configError, "cap_7d_tokens")),
     scanned: {
       files: listed.files.length,
       reparsed,

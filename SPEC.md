@@ -1,6 +1,6 @@
 # SPEC: claude-usage-widget
 
-**Created:** 2026-10-20 | **Last revised:** 2026-10-20
+**Created:** 2026-10-20 | **Last revised:** 2026-12-01
 
 The widget predates this file; `README.md` and `CLAUDE.md` describe the shipped
 behaviour. This spec starts with the battery-mode change and grows from here.
@@ -76,3 +76,21 @@ skipping files with mtime older than 7 days drops no in-window call.
 - [x] G6: widget renders `Gemini 5h` / `Gemini 7d` rows below the stats strip: uncalibrated `142k tok · 18t`, no bar; calibrated blue bar, EST chip, `XX% (142k)`. Hidden when brain dir absent; dims when older than 10 min.
 - [x] G7: section height fixed at 48px uncalibrated (58 both caps, 53 one).
 - [x] G8: `tools/check-gemini-stats.mjs` covers G1-G6 plus no fragments and balanced backticks; all `tools/check-*.mjs` pass.
+
+### Gemini bars (2026-12-01, supersedes G4, G6, G7)
+
+G4's "absent caps -> uncalibrated", G6's "uncalibrated: no bar" and G7's
+48/53/58px heights no longer hold; B1-B6 replace them.
+
+**Decision.** Both Gemini rows always render as bars, against default
+reference caps when the user sets none. Assumption: 10M (5h) / 50M (7d)
+non-cache tokens are planning numbers, not Google limits; labelled EST and
+named "default reference cap" in the tooltip so they cannot be read as a quota.
+
+- [x] B1: no user caps -> `est_5h` / `est_7d` are `{status:"ok", source:"default_est"}` against 10,000,000 / 50,000,000 `non_cache_tokens`.
+- [x] B2: a user cap overrides the default for its window only, measured in the configured `token_basis`, `source:"calibrated_est"`; the other window keeps its default.
+- [x] B3: a malformed `gemini` block applies no cap (no default fallback), `est_*` uncalibrated, `last_error` set.
+- [x] B4: each row is `.cw-gem-top` (15px) + 4px + Claude's `.cw-track` (5px); fill is `.cw-fill[data-provider="gemini"]`, `--gemini` `#4B8BF5` light / `#5B9BF8` dark at level ok, shared warn (70+) / crit (90+). No estimate -> empty track, counts shown.
+- [x] B5: EST chip on every row; value `XX% · 5.0M`; tooltip names default vs configured cap and the rolloff time.
+- [x] B6: section exactly 72px in every visible state, 0px when the brain dir is absent; server-monitor `top` 306.5px -> 378.5px.
+- [x] B7: `check-gemini-stats.mjs` asserts B1-B6 (height via the stylesheet note); all 7 `tools/check-*.mjs` pass.
