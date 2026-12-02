@@ -101,3 +101,4 @@ Round 1 on 9d1815f (base 3509614): PASS WITH ISSUES, confidence medium. QA re-ra
 - LOW 0-byte, CRLF, multi-byte and stat/read-race cases unpinned -> **fixed** for 0-byte + CRLF (new test). Multi-byte was already pinned (QA missed it). The race is correct by reading and stays unpinned.
 Not tested by QA: real transcripts, Übersicht render and the measured 384.5px card, launchd end to end, its own fuzz fixtures (mktemp denied).
 - 2026-12-02 | 8deb096 | R2 | PASS | CRIT 0 HIGH 0 MED 0 | qa Gemini 4 Carbon | build Gemini 4 Carbon | [qa/2026-12-02-8deb096.md](qa/2026-12-02-8deb096.md) | session-triggered Gemini 5h window
+- 2026-12-02 | b9ce1a3 | R2 | PASS WITH ISSUES | CRIT 0 HIGH 0 MED 0 | qa Gemini 4 Hydrogen | build Gemini 4 Hydrogen | [qa/2026-12-02-b9ce1a3.md](qa/2026-12-02-b9ce1a3.md) | per-turn model tracking and model_weights
