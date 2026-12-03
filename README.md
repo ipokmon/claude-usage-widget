@@ -126,6 +126,42 @@ malformed `gemini` block applies **no** cap at all: the rows show
 `142k  —` over an empty track and the error is in the tooltip, so a typo
 never draws a bar against a cap you did not mean.
 
+**Token and model weights (optional).** Every basis is a weight vector over
+`{ input, cache_read, output }`, and every weighted count in the poller is one
+formula, `weightedCount()` in `poller/gemini-stats-lib.mjs`:
+`model_weight × (w.input·input + w.cache_read·cache_read + w.output·output)`,
+rounded once on the window's sum. `token_basis` is a named preset of that vector:
+
+| `token_basis` | input | cache_read | output |
+| --- | --- | --- | --- |
+| `non_cache_tokens` (default) | 1 | 0 | 1 |
+| `total_tokens` | 1 | 1 | 1 |
+| `input_tokens` | 1 | 0 | 0 |
+| `output_tokens` | 0 | 0 | 1 |
+| `cache_read_tokens` | 0 | 1 | 0 |
+
+Set `token_weights` instead to price cache reads in between (e.g.
+`{ "input": 1, "cache_read": 0.1, "output": 4 }`); setting it together with
+`token_basis` is a config error, since the caps would be in two units. Set
+`model_weights` (relative to `carbon`) to weigh calls by model. Once either is
+set, **your caps are in weighted tokens**: each window carries
+`weighted_tokens` and the `weights` applied, and a calibrated estimate says
+`basis: "weighted_tokens"`. Windows on a default reference cap stay in plain
+`non_cache_tokens`, the unit those caps were picked in.
+
+**Subagent models.** A subagent or swarm child has its own transcript with no
+model selection. Its calls take the model the parent asked for
+(`invoke_subagent` `Model` / `swarm` `add` `model`; `flash` = hydrogen;
+omitted or `inherit` = the parent's model at the spawn), linked through the
+parent's `Created the following subagent:` line (`poller/gemini-links.mjs`).
+Links ride the existing per-file parse, so they cost no extra read. Each
+window reports `by_model` and `unknown_share` (unattributed share of
+`total_tokens`; `null` when the window has no tokens), and `weight_gap` when
+`model_weights` has no `unknown` entry but unattributed calls exist (they
+weigh 1.0). `scanned` counts `links`, `links_resolved`, `bad_links`,
+`link_errors` (cycles, or more than 8 inherit hops), `link_conflicts` and
+`unmapped_hints`. None of this changes the widget.
+
 **Reset windows (optional).** If you know when a Gemini limit resets, give one
 reset moment per window, ISO 8601 **with a timezone** (`Z` or `+hh:mm`):
 
@@ -225,6 +261,48 @@ not work either: with no usable cookie it keeps rewriting `usage.json` as a
 failed poll, so the widget shows the "No usage data yet" state, not Claude-off.
 Before Dec 27 the Gemini scan needs its own launchd job (or a poller flag that
 skips the Claude fetch and writes an explicit off marker); that is not built.
+
+### Calibrating Gemini
+
+The EST % is only as good as its caps and weights, so fit them to what
+Antigravity's own usage meter shows (one shared Gemini meter, with a 5h and a
+weekly limit). **When to log:** whenever you look at the meter, ideally at
+varied points (early and late in a window, different model mixes, long
+cached sessions). Readings under 10% used are skipped (the UI rounds to the
+whole percent), so log when the bar has moved. A 429 counts too
+(`--exhausted`).
+
+```bash
+# "Gemini 5h: 63% left, resets in 2h13m" (add --at ISO if you read it earlier)
+node tools/calibrate-gemini.mjs log --window 5h --pct-left 63 --resets-in 2h13m
+# Weekly limit hit
+node tools/calibrate-gemini.mjs log --window 7d --exhausted --resets-in 3d4h --note "429"
+# Propose caps + weights from every reading so far
+node tools/calibrate-gemini.mjs fit
+```
+
+`log` scans exactly as a poll tick does and appends one line to
+`cache/calibration-log.jsonl`: the reading, the window it implies
+(`window_end = at + resets in`), and the per-model token counts in it. No
+cookie, path, prompt text or conversation id is written. `fit` prints JSON:
+
+- `snippet.gemini`: caps, the full `token_weights` and every `model_weights`
+  entry. Paste its keys into `config.json`'s `gemini` block and **remove
+  `token_basis`** there. `fit` never writes `config.json`.
+- `parameters`: each weight, `fitted` or held at its current value with the
+  reason (`not identifiable: ...`: too little variation in that share, no
+  carbon anchor, collinear). Input and carbon are fixed at 1; `unknown` is
+  never fitted.
+- `rmse_pp` / `max_residual_pp` and per-reading `residuals` (pp of the meter),
+  with `unknown_heavy` (over 10% unattributed) and `censored` (a 429: true use
+  was at least the cap, so it biases the cap high).
+- `loo.rmse_pp`: leave-one-out error. Much larger than `rmse_pp` means the
+  fit is chasing noise: log more readings before trusting it.
+- `current`: the same metrics for the weights you have today, to compare.
+- `at_bound`: a weight that landed on its grid edge (the true value may be
+  outside the searched range).
+
+Checked by `node tools/check-calibrate.mjs`.
 
 ## Why Übersicht and not a native widget
 
@@ -752,9 +830,14 @@ tools/check-cat-rules.mjs  asserts the cat's movement rules against the CSS
 tools/check-sprite-coverage.mjs  asserts exactly one sprite is visible at all times
 tools/check-seasons.mjs    asserts each month's decoration is wired up in all four places
 tools/check-poll-cadence.mjs  asserts the poller's backoff, stale and held rules
-tools/check-gemini-stats.mjs  asserts Gemini windows, reset anchors, pace, tailing, caps, widget bars
+tools/check-gemini-stats.mjs  asserts Gemini windows, reset anchors, pace, tailing, caps, weights, links, widget bars
+tools/check-calibrate.mjs  asserts the calibrator's log validation and fit
+tools/calibrate-gemini.mjs log / fit CLI for Gemini caps and weights (manual; never writes config.json)
+tools/fixtures/gemini-subagent.jsonl  redacted subagent / swarm spawn shapes
 poller/gemini-stats.mjs    Antigravity transcript scanner -> stats.json `gemini`
-poller/gemini-stats-lib.mjs  pure window / anchor / calibration / pace functions
+poller/gemini-stats-lib.mjs  pure window / anchor / calibration / pace / weightedCount functions
+poller/gemini-links.mjs    pure subagent spawn parsing, FIFO pairing, link map, model resolution
+poller/gemini-fit-lib.mjs  pure calibration fit (grids, closed-form caps, identifiability, LOO)
 poller/jsonl-tail.mjs      incremental JSONL reader shared by both transcript scanners
 tools/install-launchd.sh   generates + loads the poll job for THIS checkout
 sprite/*.png               rabbit source sheets, one per state (2x2 poses each)

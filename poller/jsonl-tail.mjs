@@ -26,6 +26,22 @@ import { closeSync, openSync, readFileSync, readSync } from "node:fs";
 export const SEAM_BYTES = 64;
 const NL = 0x0a;
 
+// Test seam (SPEC L7): cumulative transcript bytes read and read calls, so a
+// checker can assert a no-op tick reads 0 bytes and an append reads only the
+// appended bytes plus the seam. A plain counter; no behaviour depends on it.
+let readBytes = 0;
+let readCalls = 0;
+
+/** Cumulative `{ bytes, calls }` over every transcript read in this module. */
+export function readStats() {
+  return { bytes: readBytes, calls: readCalls };
+}
+
+export function resetReadStats() {
+  readBytes = 0;
+  readCalls = 0;
+}
+
 /** Split at the last newline: complete lines (ending in "\n") and the rest. */
 export function splitAtLastNewline(buf) {
   const cut = buf.lastIndexOf(NL);
@@ -65,6 +81,8 @@ function readRange(path, from, to) {
       if (n === 0) break;
       got += n;
     }
+    readBytes += got;
+    readCalls += 1;
     return buf.subarray(0, got);
   } finally {
     closeSync(fd);
@@ -115,6 +133,8 @@ export function updateEntry(path, st, prev, codec) {
   // Only the bytes the stat saw: a write landing between stat and read is
   // picked up by the next scan's append instead of being half-recorded here.
   const all = readFileSync(path);
+  readBytes += all.length;
+  readCalls += 1;
   const buf = all.length > st.size ? all.subarray(0, st.size) : all;
   const { complete, rest } = splitAtLastNewline(buf);
   const seamBuf = complete.subarray(Math.max(0, complete.length - SEAM_BYTES));

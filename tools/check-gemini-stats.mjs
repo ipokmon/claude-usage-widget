@@ -15,9 +15,9 @@
 // CLAUDE_USAGE_CONFIG / CLAUDE_USAGE_GEMINI_BRAIN / CLAUDE_PROJECTS_DIR before
 // the poller modules are imported, so this never reads real transcripts.
 
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, appendFileSync, symlinkSync, chmodSync, utimesSync, rmSync, statSync, renameSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, appendFileSync, symlinkSync, chmodSync, utimesSync, rmSync, statSync, renameSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, dirname } from "node:path";
+import { join, dirname, basename } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -55,9 +55,14 @@ const {
   DEFAULT_CAPS,
   WINDOW_5H_MS,
   WINDOW_7D_MS,
+  weightedCount,
+  weightsFor,
+  TOKEN_BASES,
+  TOKEN_BASIS_PRESETS,
 } = lib;
+const { makeModelResolver, MAX_LINK_DEPTH } = await import("../poller/gemini-links.mjs");
 const { localDateKey, recentDateKeys } = await import("../poller/stats-lib.mjs");
-const { effective, splitAtLastNewline, planRead } = await import("../poller/jsonl-tail.mjs");
+const { effective, splitAtLastNewline, planRead, readStats, resetReadStats } = await import("../poller/jsonl-tail.mjs");
 const INDEX = join(CACHE_DIR, "gemini-index.json");
 
 let failed = 0;
@@ -82,6 +87,10 @@ const planner = (ms, inp, cr, out, step = 0, toolNames = []) =>
     ...(toolNames.length ? { tool_calls: toolNames.map((name) => ({ name, args: {} })) } : {}),
   });
 const other = (ms) => JSON.stringify({ step_index: 0, type: "USER_INPUT", created_at: iso(ms), content: "hi" });
+const spawnPlanner = (ms, inp, cr, out, calls) =>
+  JSON.stringify({ type: "PLANNER_RESPONSE", created_at: iso(ms), input_tokens: inp, cache_read_tokens: cr, output_tokens: out, tool_calls: calls });
+const resultLine = (ms, id) =>
+  JSON.stringify({ type: "GENERIC", created_at: iso(ms), content: `Created the following subagent: {"conversationId": "${id}"}` });
 
 try {
   // --- parsing ---------------------------------------------------------------
@@ -298,14 +307,16 @@ try {
   check("non-positive cap is an error", readCalibration({ gemini: { cap_5h_tokens: 0 } }).error !== null);
   check("string cap is an error", readCalibration({ gemini: { cap_7d_tokens: "1e6" } }).error !== null);
   check("model_weights non-object or non-positive is an error", readCalibration({ gemini: { model_weights: [] } }).error !== null && readCalibration({ gemini: { model_weights: { hydrogen: 0 } } }).error !== null && readCalibration({ gemini: { model_weights: { carbon: -1 } } }).error !== null);
+  const typoCal = readCalibration({ gemini: { model_weights: { hydrgen: 0.5 } } });
+  check("model_weights unknown key (typo) is an error naming the key", typoCal.calibration === null && /hydrgen/.test(typoCal.error ?? ""), JSON.stringify(typoCal));
   const mwCal = readCalibration({ gemini: { cap_5h_tokens: 1000, token_basis: "total_tokens", model_weights: { carbon: 1, hydrogen: 0.4, unknown: 1 } } });
   check("valid model_weights accepted", mwCal.error === null && mwCal.calibration?.model_weights?.hydrogen === 0.4, JSON.stringify(mwCal));
   const mwParsed = parseGeminiTranscript([...ma, ...mb].join("\n"));
-  const mwWin = windowTotals(mwParsed.entries, NOW, WINDOW_5H_MS, [], { model_weights: mwCal.calibration.model_weights, basis: "total_tokens" });
+  const mwWin = windowTotals(mwParsed.entries, NOW, WINDOW_5H_MS, [], weightsFor(mwCal.calibration));
   // carbon: 100 + 200 = 300 * 1.0 = 300; hydrogen: 300 * 0.4 = 120 -> 420 weighted vs 600 raw.
   check("weighted_tokens weights carbon vs hydrogen per turn", mwWin.total_tokens === 600 && mwWin.weighted_tokens === 420, JSON.stringify(mwWin));
   const mwEst = estimateFor(mwWin, capFor(mwCal.calibration, null, "cap_5h_tokens"));
-  check("estimateFor uses weighted_tokens when model_weights set", mwEst.used === 420 && mwEst.pct === 42, JSON.stringify(mwEst));
+  check("estimateFor uses weighted_tokens when model_weights set, named weighted_tokens (TW3)", mwEst.used === 420 && mwEst.pct === 42 && mwEst.basis === "weighted_tokens", JSON.stringify(mwEst));
   const userCap = (cap, basis = "non_cache_tokens") => ({ cap, basis, source: "calibrated_est" });
   const est = estimateFor(w5, userCap(6600));
   check("calibrated estimate: 3300 of 6600 = 50%", est.status === "ok" && est.pct === 50 && est.used === 3300 && est.source === "calibrated_est", JSON.stringify(est));
@@ -327,6 +338,220 @@ try {
   const dEst = estimateFor({ non_cache_tokens: 5_000_000 }, d5);
   check("5.0M of default 10M = 50%, tagged default_est", dEst.pct === 50 && dEst.source === "default_est", JSON.stringify(dEst));
   check("over-cap is not clamped", estimateFor({ non_cache_tokens: 15_000_000 }, d5).pct === 150);
+
+  // --- token_weights (SPEC Part 1) -------------------------------------------
+  console.log("token weights (TW1-TW6, L6)");
+  // Pre-change copy of rawForBasis, kept here because TW6 removes it from poller/.
+  const legacyRawForBasis = (inp, cr, out, basis) => {
+    if (basis === "total_tokens") return inp + cr + out;
+    if (basis === "input_tokens") return inp;
+    if (basis === "output_tokens") return out;
+    if (basis === "cache_read_tokens") return cr;
+    return inp + out;
+  };
+  const triples = [[0, 0, 0], [1000, 5000, 100], [7, 3, 11], [123456, 987654, 4321]];
+  check(
+    "TW4: the five presets reproduce rawForBasis exactly",
+    TOKEN_BASES.length === 5 &&
+      TOKEN_BASES.every((b) => triples.every(([i, c, o]) => weightedCount(i, c, o, "carbon", { token: TOKEN_BASIS_PRESETS[b], model: null }) === legacyRawForBasis(i, c, o, b)))
+  );
+  const tw = (v, extra = {}) => readCalibration({ gemini: { cap_5h_tokens: 100, token_weights: v, ...extra } });
+  const okTw = tw({ input: 1, cache_read: 0.1, output: 4 });
+  check("TW1: valid token_weights accepted; basis becomes weighted_tokens", okTw.error === null && okTw.calibration?.basis === "weighted_tokens" && okTw.calibration.token_weights.cache_read === 0.1, JSON.stringify(okTw));
+  const badTw = [
+    [{ input: 1, cache_read: 0.1 }, "token_weights.output"],
+    [{ input: 1, cache_read: -0.1, output: 1 }, "token_weights.cache_read"],
+    [{ input: 1, cache_read: Infinity, output: 1 }, "token_weights.cache_read"],
+    [{ input: "1", cache_read: 0, output: 1 }, "token_weights.input"],
+    [{ input: 0, cache_read: 0, output: 0 }, "token_weights"],
+    [{ input: 1, cache_read: 0, output: 1, cache: 1 }, "token_weights.cache"],
+    [[1, 0, 1], "token_weights"],
+  ];
+  for (const [v, key] of badTw) {
+    const r = tw(v);
+    check(`TW1: ${JSON.stringify(v)} is a config error naming gemini.${key}`, r.calibration === null && typeof r.error === "string" && r.error.includes(`gemini.${key}`), JSON.stringify(r));
+  }
+  const amb = tw({ input: 1, cache_read: 0, output: 1 }, { token_basis: "non_cache_tokens" });
+  check("TW2: token_weights + explicit token_basis is an error, never a precedence", amb.calibration === null && /ambiguous/.test(amb.error ?? "") && amb.error.includes("token_weights"), JSON.stringify(amb));
+  check("TW2: token_basis null is not explicit", tw({ input: 1, cache_read: 0, output: 1 }, { token_basis: null }).error === null);
+  check("TW3: neither weight block -> no weights applied", weightsFor(readCalibration({ gemini: { cap_5h_tokens: 5 } }).calibration) === null && weightsFor(okTw.calibration, "config error") === null);
+  check("TW3: token_weights applied as given, model null", JSON.stringify(weightsFor(okTw.calibration)) === '{"token":{"input":1,"cache_read":0.1,"output":4},"model":null}', JSON.stringify(weightsFor(okTw.calibration)));
+  const wfm = weightsFor(mwCal.calibration);
+  check("TW3: model_weights alone use the token_basis preset vector", wfm?.token === TOKEN_BASIS_PRESETS.total_tokens && wfm.model.hydrogen === 0.4, JSON.stringify(wfm));
+  check("TW3: a calibrated cap under weights is measured in weighted_tokens", capFor(okTw.calibration, null, "cap_5h_tokens")?.basis === "weighted_tokens" && capFor(mwCal.calibration, null, "cap_5h_tokens")?.basis === "weighted_tokens");
+  check(
+    "TW5: an uncapped window stays on the default cap in unweighted non_cache_tokens",
+    JSON.stringify(capFor(okTw.calibration, null, "cap_7d_tokens")) === JSON.stringify({ cap: 50_000_000, basis: "non_cache_tokens", source: "default_est" })
+  );
+  const t1 = { input: 1, cache_read: 0, output: 0 };
+  check(
+    "L6: a known model absent from model_weights weighs 1.0, never unknown's weight",
+    weightedCount(10, 0, 0, "hydrogen", { token: t1, model: { unknown: 3 } }) === 10 &&
+      weightedCount(10, 0, 0, "unknown", { token: t1, model: { unknown: 3 } }) === 30 &&
+      weightedCount(10, 0, 0, "", { token: t1, model: { unknown: 3 } }) === 30 &&
+      weightedCount(10, 0, 0, "unknown", { token: t1, model: { carbon: 2 } }) === 10
+  );
+
+  // TW4: no weights -> every pre-change field identical; only the L5 keys added.
+  const legacySum = (ents, inc, inWindow) => {
+    let a = 0;
+    let c = 0;
+    let o = 0;
+    let turns = 0;
+    let oldest = null;
+    for (const [ts, i2, c2, o2] of ents) {
+      if (!inWindow(ts)) continue;
+      a += i2;
+      c += c2;
+      o += o2;
+      turns += 1;
+      if (oldest === null || ts < oldest) oldest = ts;
+    }
+    let incomplete = 0;
+    for (const ts of inc) if (inWindow(ts)) incomplete += 1;
+    return { input_tokens: a, cache_read_tokens: c, output_tokens: o, total_tokens: a + c + o, non_cache_tokens: a + o, turns, incomplete, oldest };
+  };
+  const legacyRolling = (ents, now, ms, inc) => {
+    const from = now - ms;
+    const { oldest, ...s } = legacySum(ents, inc, (ts) => ts > from && ts <= now);
+    return { mode: "rolling", ...s, oldest_at: oldest === null ? null : new Date(oldest).toISOString(), rolloff_at: oldest === null ? null : new Date(oldest + ms).toISOString(), window_ms: ms };
+  };
+  const ADDED = ["by_model", "unknown_share", "weight_gap"];
+  for (const [label, ms] of [["5h", WINDOW_5H_MS], ["7d", WINDOW_7D_MS]]) {
+    const inc = [NOW - H, NOW - 3 * 24 * H];
+    const cur = windowTotals(entries, NOW, ms, inc);
+    const old = legacyRolling(entries, NOW, ms, inc);
+    const same = Object.keys(old).every((k) => JSON.stringify(cur[k]) === JSON.stringify(old[k]));
+    const added = Object.keys(cur).filter((k) => !(k in old)).sort();
+    check(`TW4 ${label}: pre-change fields identical, added keys exactly ${ADDED.join("/")}`, same && JSON.stringify(added) === JSON.stringify(ADDED), JSON.stringify({ added, cur, old }));
+  }
+  const anc = anchoredTotals(aEntries, NOW, WINDOW_5H_MS, anchor5);
+  check("TW4: anchored window adds the same three keys, no weighted_tokens", ADDED.every((k) => k in anc) && !("weighted_tokens" in anc) && !("weights" in anc));
+
+  // --- L5 / L6 window fields ----------------------------------------------------
+  console.log("by_model / unknown_share / weight_gap (L5, L6)");
+  const l5 = windowTotals([[NOW - H, 100, 50, 10, "carbon"], [NOW - H, 20, 0, 5, "hydrogen"], [NOW - H, 7, 3, 0, ""]], NOW, WINDOW_5H_MS);
+  check(
+    "L5: by_model per model, an untagged call counted as unknown",
+    JSON.stringify(l5.by_model) ===
+      JSON.stringify({
+        carbon: { input_tokens: 100, cache_read_tokens: 50, output_tokens: 10, turns: 1 },
+        hydrogen: { input_tokens: 20, cache_read_tokens: 0, output_tokens: 5, turns: 1 },
+        unknown: { input_tokens: 7, cache_read_tokens: 3, output_tokens: 0, turns: 1 },
+      }),
+    JSON.stringify(l5.by_model)
+  );
+  check("L5: unknown_share = unknown total_tokens / window total_tokens", l5.unknown_share === 10 / 195, String(l5.unknown_share));
+  const l5e = windowTotals([], NOW, WINDOW_5H_MS);
+  check("L5: no tokens -> by_model {}, unknown_share null (not 0%), weight_gap null", JSON.stringify(l5e.by_model) === "{}" && l5e.unknown_share === null && l5e.weight_gap === null);
+  const idleW = { token: TOKEN_BASIS_PRESETS.non_cache_tokens, model: { carbon: 1 } };
+  const idle = sessionAnchoredTotals(sEntries, firstCall + 5 * H + 1000, WINDOW_5H_MS, iso(prevReset), [], null, idleW);
+  check(
+    "L5: the idle session branch carries by_model {}, unknown_share null, weight_gap null",
+    JSON.stringify(idle?.by_model) === "{}" && idle.unknown_share === null && idle.weight_gap === null && idle.weighted_tokens === 0 && idle.weights === idleW,
+    JSON.stringify(idle)
+  );
+  const gapEntries = [[NOW - H, 100, 0, 0, "carbon"], [NOW - H, 10, 0, 0, "unknown"]];
+  const gapW = { token: TOKEN_BASIS_PRESETS.non_cache_tokens, model: { carbon: 1, hydrogen: 0.5 } };
+  const gw = windowTotals(gapEntries, NOW, WINDOW_5H_MS, [], gapW);
+  check("L6: model_weights without unknown + unknown tokens -> weight_gap, unknown at 1.0", gw.weight_gap === "unweighted_unknown_model" && gw.weighted_tokens === 110, JSON.stringify(gw));
+  check("TW3: the window echoes the vectors applied", JSON.stringify(gw.weights) === JSON.stringify(gapW));
+  check("L6: an unknown weight set -> no gap", windowTotals(gapEntries, NOW, WINDOW_5H_MS, [], { ...gapW, model: { carbon: 1, unknown: 1 } }).weight_gap === null);
+  check("L6: no unknown tokens -> no gap", windowTotals(gapEntries.slice(0, 1), NOW, WINDOW_5H_MS, [], gapW).weight_gap === null);
+
+  // --- subagent links (SPEC Part 2) --------------------------------------------
+  console.log("subagent links (E0, L1, L2, L3 depth)");
+  const FIXTURE = readFileSync(join(ROOT, "tools", "fixtures", "gemini-subagent.jsonl"), "utf8");
+  const fxLines = FIXTURE.split("\n").filter(Boolean);
+  const fx = parseGeminiTranscript(FIXTURE);
+  const ID = (n) => `aaaaaaaa-0000-4000-8000-00000000000${n}`;
+  const fts = (hms) => Date.parse(`2026-12-02T${hms}Z`);
+  check(
+    "E0/L1: five spawns linked FIFO with their model hints (flash -> hydrogen, omitted/inherit -> current model)",
+    JSON.stringify(fx.links) ===
+      JSON.stringify([
+        [ID(1), "hydrogen", fts("15:01:00")],
+        [ID(2), "carbon", fts("15:03:00")],
+        [ID(3), "carbon", fts("15:05:00")],
+        [ID(4), "hydrogen", fts("15:05:00")],
+        [ID(5), "hydrogen", fts("15:08:00")],
+      ]),
+    JSON.stringify(fx.links)
+  );
+  check("E0: swarm list is not a spawn; nothing pending, bad, orphaned or unmapped", fx.spawns.length === 5 && fx.pendingLinks.length === 0 && fx.badLinks === 0 && fx.orphanResults === 0 && fx.unmappedHints === 0, JSON.stringify(fx));
+  check("E0: the parent's own calls keep its selection", JSON.stringify(fx.entries.map((e) => e[4])) === '["carbon","carbon","carbon","hydrogen","hydrogen"]');
+  let badSplit = -1;
+  for (let k = 0; k <= fxLines.length && badSplit < 0; k += 1) {
+    const a = fxLines.slice(0, k).map((l) => `${l}\n`).join("");
+    const b = fxLines.slice(k).map((l) => `${l}\n`).join("");
+    if (JSON.stringify(mergeGeminiParts(parseGeminiTranscript(a), parseGeminiTranscript(b))) !== JSON.stringify(fx)) badSplit = k;
+  }
+  check("L2: merge(parse(a), parse(b)) equals parse(a + b) at every line boundary of the fixture", badSplit < 0, `first bad split before line ${badSplit + 1}`);
+  const seamA = `${spawnPlanner(NOW - 3 * H, 1, 0, 1, [{ name: "invoke_subagent", args: { Model: '"flash"' } }])}\n`;
+  const seamB = `${spawnPlanner(NOW - 2 * H, 1, 0, 1, [{ name: "invoke_subagent", args: { Model: '"carbon"' } }])}\n${resultLine(NOW - H, "kid-1")}\n`;
+  const seamWhole = parseGeminiTranscript(seamA + seamB);
+  check(
+    "L2: across a seam, a later chunk's result pairs with the older pending spawn (FIFO), merge equals full parse",
+    JSON.stringify(mergeGeminiParts(parseGeminiTranscript(seamA), parseGeminiTranscript(seamB))) === JSON.stringify(seamWhole) &&
+      seamWhole.links.length === 1 &&
+      seamWhole.links[0][0] === "kid-1" &&
+      seamWhole.links[0][1] === "hydrogen" &&
+      seamWhole.pendingLinks.length === 1 &&
+      seamWhole.pendingLinks[0][0] === "carbon",
+    JSON.stringify(seamWhole.links)
+  );
+  const call = (c) => spawnPlanner(NOW - H, 1, 0, 1, [c]);
+  const mal = parseGeminiTranscript(
+    [
+      call({ name: "invoke_subagent", args: { Model: "flash" } }), // not JSON-encoded
+      call({ name: "invoke_subagent", args: { Model: "1" } }), // parses to a number
+      call({ name: "swarm", args: { action: "add" } }), // action not JSON-encoded
+      call({ name: "invoke_subagent", args: { Model: '"gpt-9"' } }), // unmapped name
+      resultLine(NOW - H, "kid-2"),
+      JSON.stringify({ type: "GENERIC", created_at: iso(NOW - H), content: 'Created the following subagent: {"name": "x"}' }), // no id
+      resultLine(NOW - H, "kid-3"), // no pending call
+    ].join("\n")
+  );
+  check("L1: malformed spawns and id-less results are bad links, never linked", mal.badLinks === 4 && mal.orphanResults === 0, JSON.stringify(mal));
+  check(
+    "L1: kid-2 is NOT mis-linked onto the later valid spawn after malformed ones; placeholders consume pairs",
+    mal.unmappedHints === 1 && mal.links.length === 0 && mal.pendingLinks.length === 1 && mal.pendingLinks[0][0] === "unknown",
+    JSON.stringify(mal)
+  );
+  const aligned = parseGeminiTranscript(
+    [
+      call({ name: "invoke_subagent", args: { Model: "flash" } }), // malformed spawn
+      call({ name: "invoke_subagent", args: { Model: '"gpt-9"' } }), // valid, unmapped
+      resultLine(NOW - H, "kid-a"), // pairs with the malformed spawn: not linked
+      resultLine(NOW - H, "kid-b"), // after a malformed spawn: alignment unknown, not linked
+    ].join("\n")
+  );
+  check("L1: results at or after a malformed spawn are never linked (pairing poisoned)", aligned.links.length === 0, JSON.stringify(aligned));
+  const poison = parseGeminiTranscript(
+    [
+      call({ name: "swarm", args: { action: "run" } }), // bad swarm (not an add)
+      call({ name: "invoke_subagent", args: { Model: '"hydrogen"' } }), // A
+      call({ name: "invoke_subagent", args: { Model: '"neon"' } }), // B
+      resultLine(NOW - H, "kid-A"),
+      resultLine(NOW - H, "kid-B"),
+    ].join("\n")
+  );
+  check(
+    "L1: [bad swarm, A=hydrogen, B=neon] with [kid-A, kid-B] leaves kid-B unlinked, not mis-linked as hydrogen",
+    !poison.links.some(([id]) => id === "kid-B"),
+    JSON.stringify(poison)
+  );
+  const chain = new Map();
+  const chainLinks = new Map();
+  for (let i = 0; i <= MAX_LINK_DEPTH + 1; i += 1) {
+    chain.set(`n${i}`, {});
+    if (i > 0) chainLinks.set(`n${i}`, { parent: `n${i - 1}`, hint: "inherit", ts: 0 });
+  }
+  chainLinks.set("n0", { parent: "root", hint: "carbon", ts: 0 });
+  const deep = makeModelResolver(chain, chainLinks);
+  const shallow = makeModelResolver(chain, chainLinks);
+  check(`L3: an inherit chain deeper than MAX_LINK_DEPTH (${MAX_LINK_DEPTH}) resolves to unknown and is counted`, deep.resolve(`n${MAX_LINK_DEPTH + 1}`) === "unknown" && deep.counts.link_errors === 1);
+  check("L3: a shallow inherit chain resolves to the ancestor's model", shallow.resolve("n3") === "carbon" && shallow.counts.link_errors === 0);
 
   // --- scanner: symlinks, stale files, corrupt lines, cache hits ---------------
   console.log("scanner");
@@ -534,6 +759,163 @@ try {
   stats = JSON.parse(readFileSync(STATS, "utf8"));
   check("Claude stats rescan keeps the gemini block", stats.gemini?.status === "ok" && typeof stats.streak === "object", Object.keys(stats).join(","));
 
+  // --- subagent attribution end to end (L3-L7, TW3-TW5) -----------------------
+  console.log("subagent attribution (scanner)");
+  rmSync(BRAIN, { recursive: true, force: true });
+  mkdirSync(BRAIN, { recursive: true });
+  // The E0 fixture as a live parent "P", shifted to start 50 minutes ago.
+  const fxStart = fts("15:00:00");
+  const shiftTo = NOW - 50 * 60 * 1000;
+  const fileP = session(
+    "P",
+    fxLines.map((l) => {
+      const o = JSON.parse(l);
+      o.created_at = iso(Date.parse(o.created_at) - fxStart + shiftTo);
+      return JSON.stringify(o);
+    })
+  );
+  const M30 = NOW - 30 * 60 * 1000;
+  const GRAND = "bbbbbbbb-0000-4000-8000-000000000007";
+  const kidFile = session(ID(1), [planner(M30, 100, 0, 10, 1)]);
+  // Child 2 has no selection of its own and spawns a grandchild with an omitted model: "inherit".
+  session(ID(2), [spawnPlanner(M30, 200, 0, 20, [{ name: "invoke_subagent", args: {} }]), resultLine(M30 + 1000, GRAND)]);
+  session(ID(3), [planner(M30, 300, 0, 30, 1)]);
+  session(ID(4), [planner(M30, 400, 0, 40, 1)]);
+  session(ID(5), [planner(M30, 500, 0, 50, 1)]);
+  session(GRAND, [planner(M30 + 2000, 70, 0, 7, 1)]);
+  session("unlinked", [planner(M30, 50, 0, 5, 1)]);
+  r = run(NOW + 10_000);
+  const bm = r.g.w5h.by_model;
+  check(
+    "L3: children take the model their parent requested; a grandchild inherits through its parent",
+    JSON.stringify(bm.carbon) === JSON.stringify({ input_tokens: 3670, cache_read_tokens: 2300, output_tokens: 327, turns: 6 }) &&
+      JSON.stringify(bm.hydrogen) === JSON.stringify({ input_tokens: 1800, cache_read_tokens: 2400, output_tokens: 180, turns: 5 }) &&
+      JSON.stringify(bm.unknown) === JSON.stringify({ input_tokens: 50, cache_read_tokens: 0, output_tokens: 5, turns: 1 }),
+    JSON.stringify(bm)
+  );
+  check("L5: unknown_share is the unlinked child's share of total_tokens", r.g.w5h.unknown_share === 55 / 10732 && r.g.w5h.total_tokens === 10732, String(r.g.w5h.unknown_share));
+  const sc = r.g.scanned;
+  check(
+    "L5: link counters (6 links, all resolved, none bad, no cycle, no conflict, nothing unmapped)",
+    sc.links === 6 && sc.links_resolved === 6 && sc.bad_links === 0 && sc.link_errors === 0 && sc.link_conflicts === 0 && sc.unmapped_hints === 0,
+    JSON.stringify(sc)
+  );
+  let ix = JSON.parse(readFileSync(INDEX, "utf8"));
+  check("L4: index v6 keeps per-file links and the derived top-level map", ix.version === 6 && ix.links[ID(1)]?.parent === "P" && ix.links[ID(1)].hint === "hydrogen" && ix.links[GRAND]?.parent === ID(2) && ix.links[GRAND].hint === "inherit" && Array.isArray(ix.files[fileP].done.links));
+  const OLD_W = ["mode", "input_tokens", "cache_read_tokens", "output_tokens", "total_tokens", "non_cache_tokens", "turns", "incomplete", "oldest_at", "rolloff_at", "window_ms", "partial"];
+  check(
+    "TW4 at the scanner: no weights -> old window keys plus exactly the L5 keys",
+    OLD_W.every((k) => k in r.g.w5h) && JSON.stringify(Object.keys(r.g.w5h).filter((k) => !OLD_W.includes(k)).sort()) === JSON.stringify(ADDED),
+    Object.keys(r.g.w5h).join(",")
+  );
+  check("TW4 at the scanner: est keys unchanged", JSON.stringify(Object.keys(r.g.est_5h)) === '["status","pct","used","cap","basis","source"]', Object.keys(r.g.est_5h).join(","));
+
+  // Weights end to end. Weighted per model: carbon 3670 + 0.1x2300 + 4x327 = 5208;
+  // hydrogen 0.5 x (1800 + 240 + 720) = 1380; unknown 50 + 20 = 70 -> 6658.
+  const TWV = { input: 1, cache_read: 0.1, output: 4 };
+  writeFileSync(CONFIG, JSON.stringify({ gemini: { cap_5h_tokens: 13316, token_weights: TWV, model_weights: { carbon: 1, hydrogen: 0.5, unknown: 1 } } }));
+  r = run(NOW + 11_000);
+  check(
+    "TW3: weights set -> each window carries weighted_tokens and the vectors applied",
+    r.g.w5h.weighted_tokens === 6658 && JSON.stringify(r.g.w5h.weights) === JSON.stringify({ token: TWV, model: { carbon: 1, hydrogen: 0.5, unknown: 1 } }) && typeof r.g.w7d.weighted_tokens === "number",
+    JSON.stringify({ w: r.g.w5h.weighted_tokens, v: r.g.w5h.weights })
+  );
+  check("TW3: the calibrated cap is measured in weighted_tokens and says so", r.g.est_5h.source === "calibrated_est" && r.g.est_5h.basis === "weighted_tokens" && r.g.est_5h.used === 6658 && r.g.est_5h.pct === 50, JSON.stringify(r.g.est_5h));
+  check(
+    "TW5: the uncapped 7d window stays on the default cap in unweighted non_cache_tokens",
+    r.g.est_7d.source === "default_est" && r.g.est_7d.basis === "non_cache_tokens" && r.g.w7d.non_cache_tokens === 6032 && r.g.est_7d.used === 6032,
+    JSON.stringify(r.g.est_7d)
+  );
+  check("L6: unknown weight set -> no weight_gap", r.g.w5h.weight_gap === null && r.g.w7d.weight_gap === null);
+  writeFileSync(CONFIG, JSON.stringify({ gemini: { cap_5h_tokens: 13316, token_weights: TWV, model_weights: { carbon: 1, hydrogen: 0.5 } } }));
+  r = run(NOW + 12_000);
+  check(
+    "L6: no unknown weight + unknown tokens -> weight_gap on both windows, unknown at 1.0, partial untouched",
+    r.g.w5h.weight_gap === "unweighted_unknown_model" && r.g.w7d.weight_gap === "unweighted_unknown_model" && r.g.w5h.weighted_tokens === 6658 && r.g.w5h.partial === false,
+    JSON.stringify({ gap: r.g.w5h.weight_gap, p: r.g.w5h.partial })
+  );
+  writeFileSync(CONFIG, JSON.stringify({ gemini: { token_weights: { input: 1, output: 1 } } }));
+  r = run(NOW + 13_000);
+  check(
+    "TW1 at the scanner: bad token_weights applies no cap (B3) and names the key",
+    r.g.est_5h.status === "uncalibrated" && r.g.est_7d.status === "uncalibrated" && /token_weights\.cache_read/.test(r.g.last_error ?? "") && !("weighted_tokens" in r.g.w5h),
+    r.g.last_error
+  );
+  writeFileSync(CONFIG, JSON.stringify({ gemini: { token_weights: TWV, token_basis: "total_tokens" } }));
+  r = run(NOW + 13_500);
+  check("TW2 at the scanner: token_weights + token_basis is a config error", /ambiguous/.test(r.g.last_error ?? "") && r.g.est_5h.status === "uncalibrated", r.g.last_error);
+  rmSync(CONFIG);
+
+  // Conflicts: Q claims child 5 with an earlier spawn and wins; a re-parse that loses the claim drops it.
+  const fileQ = session("Q", [spawnPlanner(NOW - 2 * H, 1, 0, 1, [{ name: "invoke_subagent", args: { Model: '"carbon"' } }]), resultLine(NOW - 2 * H + 1000, ID(5))]);
+  r = run(NOW + 15_000);
+  ix = JSON.parse(readFileSync(INDEX, "utf8"));
+  check("L4: two parents claim one child: the earliest spawn wins and the loser is counted", r.g.scanned.link_conflicts === 1 && ix.links[ID(5)]?.parent === "Q" && ix.links[ID(5)].hint === "carbon", JSON.stringify(ix.links[ID(5)]));
+  writeFileSync(fileQ, `${planner(NOW - 2 * H, 1, 0, 1, 1)}\n`);
+  r = run(NOW + 16_000);
+  ix = JSON.parse(readFileSync(INDEX, "utf8"));
+  check("L4: a full re-parse that loses a link removes it", r.g.scanned.link_conflicts === 0 && ix.links[ID(5)]?.parent === "P", JSON.stringify(ix.links[ID(5)]));
+  rmSync(join(BRAIN, "Q"), { recursive: true });
+
+  // A cycle: X and Y each spawn the other with an inherited model.
+  session("X", [spawnPlanner(NOW - 20 * 60 * 1000, 5, 0, 1, [{ name: "invoke_subagent", args: {} }]), resultLine(NOW - 20 * 60 * 1000 + 1000, "Y")]);
+  session("Y", [spawnPlanner(NOW - 19 * 60 * 1000, 6, 0, 1, [{ name: "invoke_subagent", args: {} }]), resultLine(NOW - 19 * 60 * 1000 + 1000, "X")]);
+  r = run(NOW + 17_000);
+  check("L3: an inherit cycle resolves to unknown and is counted once", r.g.scanned.link_errors === 1 && r.g.w5h.by_model.unknown?.input_tokens === 50 + 5 + 6, JSON.stringify({ e: r.g.scanned.link_errors, u: r.g.w5h.by_model.unknown }));
+  rmSync(join(BRAIN, "X"), { recursive: true });
+  rmSync(join(BRAIN, "Y"), { recursive: true });
+  run(NOW + 18_000);
+
+  // --- L7: tick I/O ------------------------------------------------------------
+  console.log("tick I/O (L7)");
+  utimesSync(INDEX, longAgo, longAgo);
+  resetReadStats();
+  r = run(NOW + 19_000);
+  check(
+    "L7: a no-op tick reads 0 transcript bytes and writes no index",
+    readStats().bytes === 0 && readStats().calls === 0 && statSync(INDEX).mtimeMs === longAgo * 1000 && r.g.scanned.reparsed === 0 && r.g.scanned.tailed === 0,
+    JSON.stringify(readStats())
+  );
+  check("L7: the no-op tick still reports the stored link counters", r.g.scanned.links === 6 && r.g.scanned.link_conflicts === 0 && r.g.scanned.links_resolved === 6, JSON.stringify(r.g.scanned));
+  const prevFiles = JSON.parse(readFileSync(INDEX, "utf8")).files;
+  appendFileSync(fileP, `${planner(NOW - 5 * 60 * 1000, 10, 0, 1, 20)}\n`);
+  appendFileSync(kidFile, `${planner(NOW - 5 * 60 * 1000, 20, 0, 2, 2)}\n`);
+  const wantBytes = [fileP, kidFile].reduce((s, f) => {
+    const off = prevFiles[f].offset;
+    return s + statSync(f).size - (off - Math.min(64, off));
+  }, 0);
+  check("L7: the main fixture has offset >= seam", prevFiles[fileP].offset >= 64 && prevFiles[kidFile].offset >= 64);
+  resetReadStats();
+  r = run(NOW + 20_000);
+  check(
+    "L7: an append tick reads exactly size - (offset - min(seam, offset)) per appended file",
+    readStats().bytes === wantBytes && readStats().calls === 2 && r.g.scanned.tailed === 2 && r.g.scanned.reparsed === 0,
+    JSON.stringify({ got: readStats(), wantBytes })
+  );
+  check("L7: tailed parent and child calls keep their models", r.g.w5h.by_model.hydrogen.input_tokens === 1800 + 10 + 20, JSON.stringify(r.g.w5h.by_model.hydrogen));
+  const fileS = session("s", ['{"type":"X"}']);
+  run(NOW + 21_000);
+  const offS = JSON.parse(readFileSync(INDEX, "utf8")).files[fileS].offset;
+  appendFileSync(fileS, `${planner(NOW - 60 * 1000, 1, 0, 1, 1)}\n`);
+  resetReadStats();
+  run(NOW + 22_000);
+  check(
+    "L7: offset < seam: the read clamps at the file start",
+    offS === 13 && readStats().bytes === statSync(fileS).size - (offS - Math.min(64, offS)) && readStats().bytes === statSync(fileS).size,
+    JSON.stringify({ offS, got: readStats(), size: statSync(fileS).size })
+  );
+  rmSync(join(BRAIN, "s"), { recursive: true });
+
+  // S4: the parent ages out of the scan; its children keep their links.
+  const oldPT = (NOW - 16 * 24 * H) / 1000;
+  utimesSync(fileP, oldPT, oldPT);
+  r = run(NOW + 23_000);
+  check(
+    "S4/L4: a parent pruned from the index keeps its children's links",
+    r.g.scanned.links === 6 && r.g.scanned.links_resolved === 6 && r.g.w5h.by_model.hydrogen?.input_tokens === 100 + 20 + 400 + 500 && r.g.w5h.by_model.carbon?.input_tokens === 200 + 300 + 70,
+    JSON.stringify({ s: r.g.scanned, b: r.g.w5h.by_model })
+  );
+
   // --- poll.mjs wiring --------------------------------------------------------
   console.log("poll.mjs");
   const poll = readFileSync(join(ROOT, "poller", "poll.mjs"), "utf8");
@@ -565,6 +947,39 @@ try {
   check("ValueGroup: tokens before the %, null % is a dash not 0%", vg.indexOf('className="cw-tok"') > 0 && vg.indexOf('className="cw-tok"') < vg.indexOf('className="cw-metric-pct"') && /typeof pct === "number" \? `\$\{pct\}%` : "—"/.test(vg));
   check("tooltip distinguishes default vs configured cap", src.includes('est.source === "calibrated_est"') && src.includes("default reference cap"));
   check("section hidden when brain dir absent", /function geminiVisible\(gemini\) \{\s*return Boolean\(gemini\) && gemini\.status !== "no_source";\s*\}/.test(src) && /if \(!geminiVisible\(gemini\)\) return null;/.test(src));
+  const basisLabel = src.match(/\$\{est\.basis\.replace\((\/[^/]+\/g), "([^"]*)"\)\}/);
+  const labelFor = (basis) => basis.replace(new RegExp(basisLabel[1].slice(1, -2), "g"), basisLabel[2]);
+  check("TW3: the tooltip renders basis weighted_tokens as words, not the raw key", basisLabel !== null && labelFor("weighted_tokens") === "weighted tokens", basisLabel?.[0]);
+
+  // --- TW6: one definition of the weighted count -------------------------------
+  console.log("one weighted-count definition (TW6)");
+  const WEIGHTED_ARITH_RE = /\b(?:input|cache_read|output)(?:_tokens)?\s*\*|\*\s*(?:[\w$]+\.)*(?:input|cache_read|output)(?:_tokens)?\b|model_weights\s*\[[^\]]*\]\s*\*|\*\s*model_weights\s*\[/g;
+  // Blank comments but keep line breaks, so the body range is still by line.
+  const stripComments = (s) => s.replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\n]/g, " ")).replace(/\/\/.*$/gm, "");
+  const sourceFiles = [
+    ...readdirSync(join(ROOT, "poller")).filter((f) => f.endsWith(".mjs")).map((f) => join(ROOT, "poller", f)),
+    ...readdirSync(join(ROOT, "tools")).filter((f) => f.endsWith(".mjs") && !f.startsWith("check-")).map((f) => join(ROOT, "tools", f)),
+  ];
+  const stray = [];
+  let insideBody = 0;
+  let rawRefs = 0;
+  for (const f of sourceFiles) {
+    const text = stripComments(readFileSync(f, "utf8"));
+    if (text.includes("rawForBasis")) rawRefs += 1;
+    let lo = -1;
+    let hi = -1;
+    if (basename(f) === "gemini-stats-lib.mjs") {
+      lo = text.indexOf("export function weightedCount(");
+      const end = lo < 0 ? -1 : text.slice(lo).search(/^\}$/m);
+      hi = end < 0 ? -1 : lo + end + 1;
+    }
+    for (const m of text.matchAll(WEIGHTED_ARITH_RE)) {
+      if (lo >= 0 && m.index >= lo && m.index < hi) insideBody += 1;
+      else stray.push(`${basename(f)}:${text.slice(0, m.index).split("\n").length}: ${m[0]}`);
+    }
+  }
+  check("TW6: token/model weight arithmetic appears only inside weightedCount", stray.length === 0 && insideBody > 0, stray.join(" | ") || `inside ${insideBody}`);
+  check("TW6: rawForBasis is gone from poller/ and tools/", rawRefs === 0);
   // Sum the real declarations, not the comment. The section now sits inside
   // .cw-metrics, so it costs the stack's gap + 2 rows (top height + its
   // margin-bottom + track) + its own inner gap, and carries no margin, rule or

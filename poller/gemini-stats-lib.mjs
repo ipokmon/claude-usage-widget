@@ -14,6 +14,7 @@
 // counted in `incomplete`, never summed as 0.
 
 import { recentDateKeys, localDateKey, paceFor, TOP_TOOL_WINDOW_DAYS, PEAK_HOUR_WINDOW_DAYS } from "./stats-lib.mjs";
+import { classifySpawn, spawnResultId, pairSpawns, MODEL_KEYS, INHERIT } from "./gemini-links.mjs";
 
 const HOUR_MS = 3600 * 1000;
 
@@ -37,6 +38,48 @@ export const TOKEN_BASES = [
   "cache_read_tokens",
 ];
 export const DEFAULT_TOKEN_BASIS = "non_cache_tokens";
+
+/**
+ * Every basis is a weight vector over { input, cache_read, output } (SPEC
+ * Part 1): `token_basis` is a named preset of one, so there is one formula
+ * (weightedCount), not a basis switch plus a weighted path.
+ */
+export const TOKEN_BASIS_PRESETS = Object.freeze({
+  non_cache_tokens: Object.freeze({ input: 1, cache_read: 0, output: 1 }),
+  total_tokens: Object.freeze({ input: 1, cache_read: 1, output: 1 }),
+  input_tokens: Object.freeze({ input: 1, cache_read: 0, output: 0 }),
+  output_tokens: Object.freeze({ input: 0, cache_read: 0, output: 1 }),
+  cache_read_tokens: Object.freeze({ input: 0, cache_read: 1, output: 0 }),
+});
+export const TOKEN_WEIGHT_KEYS = Object.freeze(["input", "cache_read", "output"]);
+
+/** The `basis` an estimate names once any weight was applied (Rule 3). */
+export const WEIGHTED_BASIS = "weighted_tokens";
+
+/**
+ * THE weighted count: model weight x (token-weighted input, cache_read,
+ * output). The poller's sums, the estimate and the calibrator all go through
+ * this one function; tools/check-gemini-stats.mjs fails if the arithmetic
+ * appears anywhere else.
+ *
+ * Model weight (L6): no model weights -> 1; an unknown-model entry -> the
+ * `unknown` weight when set, else 1; a known model absent from the map -> 1,
+ * never `unknown`'s weight. Unrounded: callers round once on the final sum.
+ *
+ * @param {number} inp
+ * @param {number} cr
+ * @param {number} out
+ * @param {string} model  carbon | hydrogen | neon | unknown ("" = unknown)
+ * @param {{ token: { input: number, cache_read: number, output: number }, model: Record<string, number>|null }} weights
+ */
+export function weightedCount(inp, cr, out, model, weights) {
+  const t = weights.token;
+  const mw = weights.model;
+  const m = model || "unknown";
+  const k = !mw ? 1 : m === "unknown" ? (mw.unknown ?? 1) : Object.hasOwn(mw, m) ? mw[m] : 1;
+  return k * (t.input * inp + t.cache_read * cr + t.output * out);
+}
+
 
 const isCount = (n) => typeof n === "number" && Number.isInteger(n) && n >= 0;
 
@@ -71,16 +114,29 @@ export function normalizeGeminiModel(raw) {
  * when an unusable call actually falls inside it. An undated one
  * (incomplete - incompleteAt.length) could be anywhere, so it flags both.
  *
+ * Subagent links (L1, poller/gemini-links.mjs): `spawns` holds each
+ * invoke_subagent / swarm-add call as [hint, ts] (hint: the requested model
+ * key, or for an omitted / `inherit` model the file's current model, or
+ * `"inherit"` before the chunk's first selection), `spawnResults` each
+ * `Created the following subagent:` line as [childId, spawns before it].
+ * `links` / `pendingLinks` / `orphanResults` are derived from those two by
+ * FIFO pairing. `badLinks` counts malformed spawns and unparseable result
+ * ids; `unmappedHints` counts spawns naming a model normalizeGeminiModel
+ * cannot map (linked with hint `unknown`).
+ *
  * @param {string} text
- * @returns {{ entries: Array<Array<number|string>>, replies: number[], tools: Array<[number, string]>, badLines: number, incomplete: number, incompleteAt: number[], lastModel: string }}
  */
 export function parseGeminiTranscript(text) {
   const entries = [];
   const replies = [];
   const tools = [];
   const incompleteAt = [];
+  const spawns = [];
+  const spawnResults = [];
   let badLines = 0;
   let incomplete = 0;
+  let badLinks = 0;
+  let unmappedHints = 0;
   let currentModel = "";
   for (const line of text.split("\n")) {
     if (!line.trim()) continue;
@@ -96,11 +152,28 @@ export function parseGeminiTranscript(text) {
       if (m) currentModel = normalizeGeminiModel(m[1]);
       continue;
     }
-    if (e?.type !== "PLANNER_RESPONSE") continue;
+    if (e?.type !== "PLANNER_RESPONSE") {
+      const childId = spawnResultId(e, line);
+      if (childId === null) badLinks += 1;
+      if (childId !== undefined) spawnResults.push([childId, spawns.length]);
+      continue;
+    }
     const ts = Date.parse(e.created_at ?? "");
+    const calls = Array.isArray(e.tool_calls) ? e.tool_calls : [];
+    for (const c of calls) {
+      const spawn = classifySpawn(c, normalizeGeminiModel);
+      if (!spawn) continue;
+      if (spawn.bad) {
+        badLinks += 1;
+        spawns.push(null); // placeholder keeps FIFO pairing aligned
+        continue;
+      }
+      if (spawn.unmapped) unmappedHints += 1;
+      spawns.push([spawn.model ?? (currentModel || INHERIT), Number.isNaN(ts) ? null : ts]);
+    }
     if (!Number.isNaN(ts)) {
       replies.push(ts);
-      for (const c of Array.isArray(e.tool_calls) ? e.tool_calls : []) {
+      for (const c of calls) {
         if (typeof c?.name === "string" && c.name) tools.push([ts, c.name]);
       }
     }
@@ -112,21 +185,46 @@ export function parseGeminiTranscript(text) {
     }
     entries.push([ts, inp, cr, out, currentModel]);
   }
-  return { entries, replies, tools, badLines, incomplete, incompleteAt, lastModel: currentModel };
+  return finishParse({ entries, replies, tools, badLines, incomplete, incompleteAt, lastModel: currentModel, spawns, spawnResults, badLinks, unmappedHints });
+}
+
+/** One key order for parse and merge, so their JSON compares byte for byte. */
+function finishParse(p) {
+  const { links, pendingLinks, orphanResults } = pairSpawns(p.spawns, p.spawnResults);
+  return {
+    entries: p.entries,
+    replies: p.replies,
+    tools: p.tools,
+    badLines: p.badLines,
+    incomplete: p.incomplete,
+    incompleteAt: p.incompleteAt,
+    lastModel: p.lastModel,
+    spawns: p.spawns,
+    spawnResults: p.spawnResults,
+    links,
+    pendingLinks,
+    orphanResults,
+    badLinks: p.badLinks,
+    unmappedHints: p.unmappedHints,
+  };
 }
 
 /**
  * Two parses of consecutive pieces of one file -> the parse of both. Every
- * field is a list or a count, so concatenation and addition make this equal a
- * full parse (poller/jsonl-tail.mjs relies on that). Entries in `b` parsed
- * before `b`'s first model-selection line inherit `a.lastModel`.
+ * stored field is a list or a count, so concatenation and addition make this
+ * equal a full parse (poller/jsonl-tail.mjs relies on that). Entries and
+ * spawns in `b` parsed before `b`'s first model-selection line inherit
+ * `a.lastModel`; `b`'s results are re-based onto `a`'s spawn count and the
+ * links re-paired over the whole file.
  */
 export function mergeGeminiParts(a, b) {
   const prior = a.lastModel || "";
   const bEntries = prior
     ? b.entries.map((e) => (e[4] ? e : [e[0], e[1], e[2], e[3], prior]))
     : b.entries;
-  return {
+  const aSpawns = a.spawns ?? [];
+  const bSpawns = prior ? (b.spawns ?? []).map((s) => (s !== null && s[0] === INHERIT ? [prior, s[1]] : s)) : b.spawns ?? [];
+  return finishParse({
     entries: [...a.entries, ...bEntries],
     replies: [...a.replies, ...b.replies],
     tools: [...a.tools, ...b.tools],
@@ -134,7 +232,11 @@ export function mergeGeminiParts(a, b) {
     incomplete: a.incomplete + b.incomplete,
     incompleteAt: [...(a.incompleteAt ?? []), ...(b.incompleteAt ?? [])],
     lastModel: b.lastModel || prior,
-  };
+    spawns: [...aSpawns, ...bSpawns],
+    spawnResults: [...(a.spawnResults ?? []), ...(b.spawnResults ?? []).map(([id, n]) => [id, n + aSpawns.length])],
+    badLinks: (a.badLinks ?? 0) + (b.badLinks ?? 0),
+    unmappedHints: (a.unmappedHints ?? 0) + (b.unmappedHints ?? 0),
+  });
 }
 
 export const GEMINI_CODEC = Object.freeze({ parse: parseGeminiTranscript, merge: mergeGeminiParts });
@@ -183,50 +285,81 @@ export function activityFor(replies, tools, now) {
   };
 }
 
-function rawForBasis(inp, cr, out, basis) {
-  if (basis === "total_tokens") return inp + cr + out;
-  if (basis === "input_tokens") return inp;
-  if (basis === "output_tokens") return out;
-  if (basis === "cache_read_tokens") return cr;
-  return inp + out;
+const MODEL_KEY_SET = new Set(MODEL_KEYS);
+
+/** An entry's model as a by_model key: "" or anything unnamed is `unknown`. */
+export const modelKey = (model) => (MODEL_KEY_SET.has(model) ? model : "unknown");
+
+/**
+ * L6: set model weights with no `unknown` key leave unknown-model tokens at
+ * 1.0, which is a guess, not a calibration; say so on the window.
+ */
+function weightGapFor(weights, unknownTotal) {
+  if (!weights?.model || Object.hasOwn(weights.model, "unknown") || unknownTotal === 0) return null;
+  return "unweighted_unknown_model";
 }
 
-/** Sums of the entries `inWindow` accepts, plus how many unusable calls it holds. */
-function sumEntries(entries, incompleteAt, inWindow, weightOpts = null) {
+/**
+ * Sums of the entries `inWindow` accepts, plus how many unusable calls it
+ * holds. `weights` ({ token, model } or null) adds `weighted_tokens`, rounded
+ * once on the final sum, and echoes the vectors applied (TW3).
+ */
+function sumEntries(entries, incompleteAt, inWindow, weights = null) {
   let input = 0;
   let cacheRead = 0;
   let output = 0;
   let turns = 0;
   let oldest = null;
   let weighted = 0;
-  const weights = weightOpts?.model_weights ?? null;
-  const basis = weightOpts?.basis ?? DEFAULT_TOKEN_BASIS;
-  for (const [ts, inp, cr, out, model = ""] of entries) {
+  const byModel = new Map();
+  for (const [ts, inp, cr, out, model] of entries) {
     if (!inWindow(ts)) continue;
     input += inp;
     cacheRead += cr;
     output += out;
     turns += 1;
     if (oldest === null || ts < oldest) oldest = ts;
-    if (weights) {
-      const m = model || "unknown";
-      const w = weights[m] ?? weights.unknown ?? 1;
-      weighted += rawForBasis(inp, cr, out, basis) * w;
+    const m = modelKey(model);
+    let b = byModel.get(m);
+    if (!b) {
+      b = { input_tokens: 0, cache_read_tokens: 0, output_tokens: 0, turns: 0 };
+      byModel.set(m, b);
     }
+    b.input_tokens += inp;
+    b.cache_read_tokens += cr;
+    b.output_tokens += out;
+    b.turns += 1;
+    if (weights) weighted += weightedCount(inp, cr, out, m, weights);
   }
   let incomplete = 0;
   for (const ts of incompleteAt ?? []) if (inWindow(ts)) incomplete += 1;
+  const total = input + cacheRead + output;
+  const unk = byModel.get("unknown");
+  const unknownTotal = unk ? unk.input_tokens + unk.cache_read_tokens + unk.output_tokens : 0;
   return {
     input_tokens: input,
     cache_read_tokens: cacheRead,
     output_tokens: output,
-    total_tokens: input + cacheRead + output,
+    total_tokens: total,
     non_cache_tokens: input + output,
-    ...(weights ? { weighted_tokens: Math.round(weighted) } : {}),
+    ...(weights ? { weighted_tokens: Math.round(weighted), weights } : {}),
     turns,
     incomplete,
     oldest,
+    by_model: Object.fromEntries(MODEL_KEYS.filter((k) => byModel.has(k)).map((k) => [k, byModel.get(k)])),
+    // Rule 1: no tokens is not "0% unknown".
+    unknown_share: total > 0 ? unknownTotal / total : null,
+    weight_gap: weightGapFor(weights, unknownTotal),
   };
+}
+
+/**
+ * Totals over [fromMs, toMs], both inclusive: the calibrator's observed UI
+ * window (tools/calibrate-gemini.mjs log), summed exactly as a window is.
+ */
+export function rangeTotals(entries, fromMs, toMs, incompleteAt = []) {
+  const { oldest, ...sums } = sumEntries(entries, incompleteAt, (ts) => ts >= fromMs && ts <= toMs);
+  return { ...sums, oldest_at: isoOrNull(oldest) };
 }
 
 const isoOrNull = (ms) => (ms === null ? null : new Date(ms).toISOString());
@@ -384,9 +517,13 @@ export function sessionAnchoredTotals(entries, now, periodMs, anchorIso, incompl
       output_tokens: 0,
       total_tokens: 0,
       non_cache_tokens: 0,
-      ...(weightOpts?.model_weights ? { weighted_tokens: 0 } : {}),
+      ...(weightOpts ? { weighted_tokens: 0, weights: weightOpts } : {}),
       turns: 0,
       incomplete: 0,
+      // L5: an idle window has no tokens, so no share (null, not 0%).
+      by_model: {},
+      unknown_share: null,
+      weight_gap: null,
       oldest_at: null,
       rolloff_at: null,
       window_start: null,
@@ -451,11 +588,42 @@ export function readResetAnchors(cfg) {
 }
 
 /**
+ * `token_weights` (TW1): exactly { input, cache_read, output }, each a finite
+ * number >= 0, not all 0. Anything else names the offending key.
+ */
+function parseTokenWeights(v) {
+  if (typeof v !== "object" || Array.isArray(v)) {
+    return { error: "config gemini.token_weights must be an object { input, cache_read, output }" };
+  }
+  for (const k of Object.keys(v)) {
+    if (!TOKEN_WEIGHT_KEYS.includes(k)) {
+      return { error: `config gemini.token_weights.${k} is not a token weight (use input, cache_read, output)` };
+    }
+  }
+  const out = {};
+  for (const k of TOKEN_WEIGHT_KEYS) {
+    const w = v[k];
+    if (typeof w !== "number" || !Number.isFinite(w) || w < 0) {
+      return { error: `config gemini.token_weights.${k} must be a number >= 0 (all three keys are required)` };
+    }
+    out[k] = w;
+  }
+  if (TOKEN_WEIGHT_KEYS.every((k) => out[k] === 0)) {
+    return { error: "config gemini.token_weights must not be all 0" };
+  }
+  return { value: out };
+}
+
+/**
  * Optional calibration from config.json's `gemini` block. Absent means no
  * user caps (capFor() then uses DEFAULT_CAPS). Present but malformed is an error, not a
  * silent default: a typo in a cap must not quietly render a different bar.
  *
- * @returns {{ calibration: { basis: string, cap_5h_tokens: number|null, cap_7d_tokens: number|null } | null, error: string|null }}
+ * `basis` is the `token_basis` preset name, or WEIGHTED_BASIS when
+ * `token_weights` is set. `token_weights` together with an explicit
+ * `token_basis` is an error (TW2): caps would be in two units.
+ *
+ * @returns {{ calibration: { basis: string, cap_5h_tokens: number|null, cap_7d_tokens: number|null, model_weights?: Record<string, number>, token_weights?: { input: number, cache_read: number, output: number } } | null, error: string|null }}
  */
 export function readCalibration(cfg) {
   const g = cfg?.gemini;
@@ -463,7 +631,8 @@ export function readCalibration(cfg) {
   if (typeof g !== "object" || Array.isArray(g)) {
     return { calibration: null, error: "config gemini must be an object" };
   }
-  const basis = g.token_basis ?? DEFAULT_TOKEN_BASIS;
+  const basisSet = g.token_basis !== undefined && g.token_basis !== null;
+  const basis = basisSet ? g.token_basis : DEFAULT_TOKEN_BASIS;
   if (!TOKEN_BASES.includes(basis)) {
     return { calibration: null, error: `config gemini.token_basis must be one of ${TOKEN_BASES.join(", ")}` };
   }
@@ -479,19 +648,57 @@ export function readCalibration(cfg) {
     if (typeof g.model_weights !== "object" || Array.isArray(g.model_weights)) {
       return { calibration: null, error: "config gemini.model_weights must be an object" };
     }
-    const parsed = {};
+    const parsed = [];
     for (const [k, v] of Object.entries(g.model_weights)) {
+      if (!MODEL_KEYS.includes(k)) {
+        return { calibration: null, error: `config gemini.model_weights.${k} is not a model key (use ${MODEL_KEYS.join(", ")})` };
+      }
       if (typeof v !== "number" || !Number.isFinite(v) || v <= 0) {
         return { calibration: null, error: `config gemini.model_weights.${k} must be a positive number` };
       }
-      parsed[k] = v;
+      parsed.push([k, v]);
     }
-    if (Object.keys(parsed).length > 0) modelWeights = parsed;
+    if (parsed.length > 0) modelWeights = Object.fromEntries(parsed);
   }
-  if (caps.cap_5h_tokens === null && caps.cap_7d_tokens === null && modelWeights === null) {
+  let tokenWeights = null;
+  if (g.token_weights !== undefined && g.token_weights !== null) {
+    const tw = parseTokenWeights(g.token_weights);
+    if (tw.error) return { calibration: null, error: tw.error };
+    if (basisSet) {
+      return {
+        calibration: null,
+        error: "config gemini.token_weights with gemini.token_basis is ambiguous: caps would be in two units (remove token_basis)",
+      };
+    }
+    tokenWeights = tw.value;
+  }
+  if (caps.cap_5h_tokens === null && caps.cap_7d_tokens === null && modelWeights === null && tokenWeights === null) {
     return { calibration: null, error: null };
   }
-  return { calibration: { basis, ...caps, ...(modelWeights ? { model_weights: modelWeights } : {}) }, error: null };
+  return {
+    calibration: {
+      basis: tokenWeights ? WEIGHTED_BASIS : basis,
+      ...caps,
+      ...(modelWeights ? { model_weights: modelWeights } : {}),
+      ...(tokenWeights ? { token_weights: tokenWeights } : {}),
+    },
+    error: null,
+  };
+}
+
+/**
+ * The weight vectors applied to a window (TW3), or null when neither
+ * `token_weights` nor `model_weights` is set (TW4: output then carries no
+ * weighted_tokens at all). `model: null` means every model weighs 1.
+ *
+ * @returns {{ token: { input: number, cache_read: number, output: number }, model: Record<string, number>|null } | null}
+ */
+export function weightsFor(calibration, configError = null) {
+  if (configError || !calibration) return null;
+  const tw = calibration.token_weights ?? null;
+  const mw = calibration.model_weights ?? null;
+  if (!tw && !mw) return null;
+  return { token: tw ?? TOKEN_BASIS_PRESETS[calibration.basis], model: mw };
 }
 
 /**
@@ -499,7 +706,7 @@ export function readCalibration(cfg) {
  * the box. They are round planning numbers, NOT Google's limits: Google
  * publishes no token quota for Antigravity. Measured in non_cache_tokens
  * (input + output) because that is the unit they were picked in, whatever
- * token_basis a user configures for their own caps.
+ * token_basis or weights a user configures for their own caps (TW5).
  */
 export const DEFAULT_CAPS = Object.freeze({ cap_5h_tokens: 10_000_000, cap_7d_tokens: 50_000_000 });
 export const DEFAULT_CAP_BASIS = "non_cache_tokens";
@@ -518,27 +725,30 @@ export const DEFAULT_CAP_BASIS = "non_cache_tokens";
  */
 export function capFor(calibration, configError, key) {
   if (configError) return null;
-  const mw = calibration?.model_weights ?? null;
   const user = calibration?.[key];
   if (typeof user === "number" && user > 0) {
-    return { cap: user, basis: calibration.basis, source: "calibrated_est", ...(mw ? { model_weights: mw } : {}) };
+    // TW3: once any weight is applied the cap is in weighted units, and the
+    // estimate names that variant, never the preset it was derived from.
+    const basis = weightsFor(calibration) ? WEIGHTED_BASIS : calibration.basis;
+    return { cap: user, basis, source: "calibrated_est" };
   }
   return { cap: DEFAULT_CAPS[key], basis: DEFAULT_CAP_BASIS, source: "default_est" };
 }
 
 /**
- * Estimated % of a cap. No cap returns no number at all, so nothing downstream
- * can draw a fill from it. Not clamped: over 100 means the cap is wrong or
- * exceeded, and both are worth seeing.
+ * Estimated % of a cap: the window's count in the cap's own `basis` (a token
+ * field, or `weighted_tokens`). No cap returns no number at all, so nothing
+ * downstream can draw a fill from it. Not clamped: over 100 means the cap is
+ * wrong or exceeded, and both are worth seeing.
  *
- * @param {{ cap: number, basis: string, source: string, model_weights?: Record<string, number> } | null} capInfo
+ * @param {{ cap: number, basis: string, source: string } | null} capInfo
  */
 export function estimateFor(totals, capInfo) {
   if (!totals || !capInfo || typeof capInfo.cap !== "number" || !(capInfo.cap > 0)) {
     return { status: "uncalibrated" };
   }
-  const { cap, basis, source, model_weights: mw } = capInfo;
-  const used = mw && isCount(totals.weighted_tokens) ? totals.weighted_tokens : totals[basis];
+  const { cap, basis, source } = capInfo;
+  const used = totals[basis];
   if (!isCount(used)) return { status: "uncalibrated" };
   return { status: "ok", pct: Math.round((used / cap) * 100), used, cap, basis, source };
 }
