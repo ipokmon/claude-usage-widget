@@ -155,7 +155,7 @@ export function parseGeminiTranscript(text) {
     if (e?.type !== "PLANNER_RESPONSE") {
       const childId = spawnResultId(e, line);
       if (childId === null) badLinks += 1;
-      else if (childId !== undefined) spawnResults.push([childId, spawns.length]);
+      if (childId !== undefined) spawnResults.push([childId, spawns.length]);
       continue;
     }
     const ts = Date.parse(e.created_at ?? "");
@@ -165,6 +165,7 @@ export function parseGeminiTranscript(text) {
       if (!spawn) continue;
       if (spawn.bad) {
         badLinks += 1;
+        spawns.push(null); // placeholder keeps FIFO pairing aligned
         continue;
       }
       if (spawn.unmapped) unmappedHints += 1;
@@ -222,7 +223,7 @@ export function mergeGeminiParts(a, b) {
     ? b.entries.map((e) => (e[4] ? e : [e[0], e[1], e[2], e[3], prior]))
     : b.entries;
   const aSpawns = a.spawns ?? [];
-  const bSpawns = prior ? (b.spawns ?? []).map((s) => (s[0] === INHERIT ? [prior, s[1]] : s)) : b.spawns ?? [];
+  const bSpawns = prior ? (b.spawns ?? []).map((s) => (s !== null && s[0] === INHERIT ? [prior, s[1]] : s)) : b.spawns ?? [];
   return finishParse({
     entries: [...a.entries, ...bEntries],
     replies: [...a.replies, ...b.replies],
@@ -649,6 +650,9 @@ export function readCalibration(cfg) {
     }
     const parsed = [];
     for (const [k, v] of Object.entries(g.model_weights)) {
+      if (!MODEL_KEYS.includes(k)) {
+        return { calibration: null, error: `config gemini.model_weights.${k} is not a model key (use ${MODEL_KEYS.join(", ")})` };
+      }
       if (typeof v !== "number" || !Number.isFinite(v) || v <= 0) {
         return { calibration: null, error: `config gemini.model_weights.${k} must be a positive number` };
       }

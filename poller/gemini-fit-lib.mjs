@@ -59,7 +59,9 @@ const r4 = (x) => (typeof x === "number" && Number.isFinite(x) ? Math.round(x * 
 /** The fit's weight vector -> weightedCount's `weights`. */
 export function weightsOf(vec) {
   return {
-    token: { input: 1, cache_read: vec.cache_read, output: vec.output },
+    // input is held, never fitted: keep the configured effective vector
+    // (input is 0 for the output_tokens / cache_read_tokens bases).
+    token: { input: vec.input ?? 1, cache_read: vec.cache_read, output: vec.output },
     model: { carbon: 1, hydrogen: vec.hydrogen, neon: vec.neon, unknown: 1 },
   };
 }
@@ -381,6 +383,7 @@ export function heldVector(calibration) {
   const token = calibration?.token_weights ?? TOKEN_BASIS_PRESETS[calibration?.basis] ?? TOKEN_BASIS_PRESETS[DEFAULT_TOKEN_BASIS];
   const mw = calibration?.model_weights ?? {};
   return {
+    input: token.input,
     cache_read: token.cache_read,
     output: token.output,
     hydrogen: Object.hasOwn(mw, "hydrogen") ? mw.hydrogen : 1,
@@ -541,7 +544,7 @@ export function fitLog(lines, { meter = DEFAULT_METER, calibration = null } = {}
       gemini: {
         cap_5h_tokens: caps["5h"].value,
         cap_7d_tokens: caps["7d"].value,
-        token_weights: { input: 1, cache_read: full.vec.cache_read, output: full.vec.output },
+        token_weights: { input: full.vec.input ?? 1, cache_read: full.vec.cache_read, output: full.vec.output },
         model_weights: { carbon: 1, hydrogen: full.vec.hydrogen, neon: full.vec.neon, unknown: 1 },
       },
     },

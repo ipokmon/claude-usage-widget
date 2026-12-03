@@ -307,6 +307,8 @@ try {
   check("non-positive cap is an error", readCalibration({ gemini: { cap_5h_tokens: 0 } }).error !== null);
   check("string cap is an error", readCalibration({ gemini: { cap_7d_tokens: "1e6" } }).error !== null);
   check("model_weights non-object or non-positive is an error", readCalibration({ gemini: { model_weights: [] } }).error !== null && readCalibration({ gemini: { model_weights: { hydrogen: 0 } } }).error !== null && readCalibration({ gemini: { model_weights: { carbon: -1 } } }).error !== null);
+  const typoCal = readCalibration({ gemini: { model_weights: { hydrgen: 0.5 } } });
+  check("model_weights unknown key (typo) is an error naming the key", typoCal.calibration === null && /hydrgen/.test(typoCal.error ?? ""), JSON.stringify(typoCal));
   const mwCal = readCalibration({ gemini: { cap_5h_tokens: 1000, token_basis: "total_tokens", model_weights: { carbon: 1, hydrogen: 0.4, unknown: 1 } } });
   check("valid model_weights accepted", mwCal.error === null && mwCal.calibration?.model_weights?.hydrogen === 0.4, JSON.stringify(mwCal));
   const mwParsed = parseGeminiTranscript([...ma, ...mb].join("\n"));
@@ -510,8 +512,25 @@ try {
       resultLine(NOW - H, "kid-3"), // no pending call
     ].join("\n")
   );
-  check("L1: malformed spawns and id-less results are bad links, never linked", mal.badLinks === 4 && mal.orphanResults === 1, JSON.stringify(mal));
-  check("L1: an unmapped model name links with hint unknown and is counted", mal.unmappedHints === 1 && JSON.stringify(mal.links.map((l) => [l[0], l[1]])) === '[["kid-2","unknown"]]', JSON.stringify(mal.links));
+  check("L1: malformed spawns and id-less results are bad links, never linked", mal.badLinks === 4 && mal.orphanResults === 0, JSON.stringify(mal));
+  check(
+    "L1: kid-2 is NOT mis-linked onto the later valid spawn after malformed ones; placeholders consume pairs",
+    mal.unmappedHints === 1 && mal.links.length === 0 && mal.pendingLinks.length === 1 && mal.pendingLinks[0][0] === "unknown",
+    JSON.stringify(mal)
+  );
+  const aligned = parseGeminiTranscript(
+    [
+      call({ name: "invoke_subagent", args: { Model: "flash" } }), // malformed spawn
+      call({ name: "invoke_subagent", args: { Model: '"gpt-9"' } }), // valid, unmapped
+      resultLine(NOW - H, "kid-a"), // pairs with the malformed spawn: not linked
+      resultLine(NOW - H, "kid-b"), // pairs with the valid spawn
+    ].join("\n")
+  );
+  check(
+    "L1: a valid pair after a malformed spawn still links to the right model",
+    aligned.links.length === 1 && aligned.links[0][0] === "kid-b" && aligned.links[0][1] === "unknown",
+    JSON.stringify(aligned)
+  );
   const chain = new Map();
   const chainLinks = new Map();
   for (let i = 0; i <= MAX_LINK_DEPTH + 1; i += 1) {
@@ -772,7 +791,7 @@ try {
     JSON.stringify(sc)
   );
   let ix = JSON.parse(readFileSync(INDEX, "utf8"));
-  check("L4: index v5 keeps per-file links and the derived top-level map", ix.version === 5 && ix.links[ID(1)]?.parent === "P" && ix.links[ID(1)].hint === "hydrogen" && ix.links[GRAND]?.parent === ID(2) && ix.links[GRAND].hint === "inherit" && Array.isArray(ix.files[fileP].done.links));
+  check("L4: index v6 keeps per-file links and the derived top-level map", ix.version === 6&& ix.links[ID(1)]?.parent === "P" && ix.links[ID(1)].hint === "hydrogen" && ix.links[GRAND]?.parent === ID(2) && ix.links[GRAND].hint === "inherit" && Array.isArray(ix.files[fileP].done.links));
   const OLD_W = ["mode", "input_tokens", "cache_read_tokens", "output_tokens", "total_tokens", "non_cache_tokens", "turns", "incomplete", "oldest_at", "rolloff_at", "window_ms", "partial"];
   check(
     "TW4 at the scanner: no weights -> old window keys plus exactly the L5 keys",

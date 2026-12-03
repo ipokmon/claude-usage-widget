@@ -63,7 +63,7 @@ const STATS_PATH = join(dirname(CACHE_PATH), "stats.json");
 export const INDEX_PATH = join(dirname(CACHE_PATH), "gemini-index.json");
 // v5 adds subagent spawns / links to each file's parse and the derived
 // top-level `links` map (SPEC L4); a v4 index is discarded and rebuilt once.
-export const INDEX_VERSION = 5;
+export const INDEX_VERSION = 6; // v6: null placeholders for malformed spawns
 const TRANSCRIPT_SEGMENTS = [".system_generated", "logs", "transcript.jsonl"];
 
 /** The 5h window moves turn by turn; two minutes keeps it fresh at ~nil cost. */

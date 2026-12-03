@@ -310,13 +310,21 @@ try {
     JSON.stringify(entry.breakdown?.by_model) === JSON.stringify({ carbon: { input: 1000, cache_read: 500, output: 100 } }) && entry.breakdown.turns === 1 && entry.breakdown.partial === false && entry.breakdown.unknown_share === 0,
     JSON.stringify(entry.breakdown)
   );
-  check("C3: config weights recorded, index version recorded", entry.config_weights?.model?.hydrogen === 0.4 && entry.index_version === 5, JSON.stringify(entry.config_weights));
+  check("C3: config weights recorded, index version recorded", entry.config_weights?.model?.hydrogen === 0.4 && entry.index_version === 6, JSON.stringify(entry.config_weights));
   check("C3: no cookie, path, prompt text or conversation id in the line", !/SECRET|conv-secret-id|prompt text|cw-calibrate/.test(first), first);
   check("C2: log updates the index exactly as a tick would", existsSync(join(CACHE_DIR, "gemini-index.json")));
   const ex = runCli("log", "--window", "7d", "--exhausted", "--resets-in", "2d4h");
   const both = logText();
   check("C3: a second reading appends; the first line is untouched", ex.status === 0 && both.startsWith(first) && both.split("\n").filter(Boolean).length === 2, ex.stderr);
   check("C3: exhausted reading has pct_left null", JSON.parse(both.split("\n")[1]).pct_left === null && JSON.parse(both.split("\n")[1]).exhausted === true);
+  // weightsOf keeps the effective token vector: no forced input: 1.
+  const outW = weightsOf({ input: 0, cache_read: 0, output: 1, hydrogen: 1, neon: 1 });
+  check("weightsOf preserves input 0 (output_tokens basis), not a forced 1", outW.token.input === 0 && outW.token.output === 1, JSON.stringify(outW.token));
+  check("weightsOf defaults input to 1 when the vector has none", weightsOf({ cache_read: 0.2, output: 2, hydrogen: 1, neon: 1 }).token.input === 1);
+  const heldOut = fit.heldVector({ basis: "output_tokens" });
+  check("heldVector carries the preset's input weight (0 for output_tokens)", heldOut.input === 0 && heldOut.output === 1, JSON.stringify(heldOut));
+  const heldTw = fit.heldVector({ token_weights: { input: 2, cache_read: 0.5, output: 4 } });
+  check("heldVector carries configured token_weights.input unchanged", heldTw.input === 2 && weightsOf(heldTw).token.input === 2, JSON.stringify(heldTw));
   const f = runCli("fit");
   let fo = null;
   try {

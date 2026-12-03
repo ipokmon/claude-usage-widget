@@ -116,14 +116,16 @@ export function pairSpawns(spawns, results) {
   let orphans = 0;
   for (const [childId, before] of results) {
     if (before > next) {
-      const [hint, ts] = spawns[next];
-      links.push([childId, hint, ts]);
+      // A null on either side is a malformed spawn or an id-less result: it
+      // still consumes its partner so later pairs do not drift, but never links.
+      const spawn = spawns[next];
+      if (spawn !== null && childId !== null) links.push([childId, spawn[0], spawn[1]]);
       next += 1;
     } else {
       orphans += 1;
     }
   }
-  return { links, pendingLinks: spawns.slice(next), orphanResults: orphans };
+  return { links, pendingLinks: spawns.slice(next).filter((s) => s !== null), orphanResults: orphans };
 }
 
 const tsKey = (ts) => (typeof ts === "number" && Number.isFinite(ts) ? ts : Infinity);
