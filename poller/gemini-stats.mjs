@@ -25,12 +25,19 @@
 // fixed [window_start, resets_at) on that schedule (advanceWindow), with a
 // `resets in` on the row and, for 7d, a pace line.
 //
+// MODELS: calls are tagged by the transcript's Model Selection; a subagent /
+// swarm child without one takes the model its parent requested for it
+// (poller/gemini-links.mjs, SPEC L1-L5). Links ride the same per-file parse,
+// so they cost no extra file read. Each window reports `by_model` and
+// `unknown_share`; `token_weights` / `model_weights` add `weighted_tokens`
+// through the one weightedCount() definition.
+//
 // Run directly (`node poller/gemini-stats.mjs`) or let poll.mjs call
 // runGeminiIfDue().
 
 import { readdirSync, readFileSync, lstatSync, writeFileSync, renameSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { CACHE_PATH, CONFIG_PATH } from "./lib.mjs";
 import { updateEntry, effective } from "./jsonl-tail.mjs";
@@ -42,19 +49,21 @@ import {
   readResetAnchors,
   estimateFor,
   capFor,
+  weightsFor,
   activityFor,
   WINDOW_5H_MS,
   WINDOW_7D_MS,
   SCAN_CUTOFF_MS,
 } from "./gemini-stats-lib.mjs";
+import { buildLinkMap, makeModelResolver } from "./gemini-links.mjs";
 
 export const BRAIN_DIR =
   process.env.CLAUDE_USAGE_GEMINI_BRAIN || join(homedir(), ".gemini", "antigravity", "brain");
 const STATS_PATH = join(dirname(CACHE_PATH), "stats.json");
-const INDEX_PATH = join(dirname(CACHE_PATH), "gemini-index.json");
-// v4 stores per-turn model in entries ([ts, inp, cr, out, model]) and `lastModel`
-// for incremental tailing; a v3 index is discarded and rebuilt once.
-const INDEX_VERSION = 4;
+export const INDEX_PATH = join(dirname(CACHE_PATH), "gemini-index.json");
+// v5 adds subagent spawns / links to each file's parse and the derived
+// top-level `links` map (SPEC L4); a v4 index is discarded and rebuilt once.
+export const INDEX_VERSION = 5;
 const TRANSCRIPT_SEGMENTS = [".system_generated", "logs", "transcript.jsonl"];
 
 /** The 5h window moves turn by turn; two minutes keeps it fresh at ~nil cost. */
@@ -135,7 +144,7 @@ function writeJsonAtomic(path, obj) {
  * cap and a bad reset anchor are both config errors: either one means no cap
  * is applied (B3), and a bad anchor leaves both windows rolling.
  */
-function readGeminiConfig() {
+export function readGeminiConfig() {
   const none = { calibration: null, anchors: { reset_5h_at: null, reset_7d_at: null }, error: null };
   let raw;
   try {
@@ -155,24 +164,29 @@ function readGeminiConfig() {
   return { calibration: cal.calibration, anchors: res.anchors, error: errors.length ? errors.join("; ") : null };
 }
 
-/** Rescan changed transcripts, then sum both windows from the merged index. */
-export function computeGemini(now = Date.now()) {
-  const { calibration, anchors, error: configError } = readGeminiConfig();
+/** S1: a transcript's conversation id is its session directory's name. */
+export const conversationIdFor = (transcriptPath) => basename(dirname(dirname(dirname(transcriptPath))));
+
+const isPlainObject = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
+
+/**
+ * Bring the index up to date and return every call in the scan set, with
+ * subagent models resolved (L3). Shared by computeGemini and the calibrator's
+ * `log` (C2), so a logged reading sums exactly what a tick would.
+ *
+ * I/O stays O(changed bytes): unchanged files are index hits, live ones are
+ * tailed, and a tick that read and pruned nothing neither rebuilds the link
+ * map nor rewrites the index (P3).
+ *
+ * @returns {object|null}  null when the brain dir does not exist
+ */
+export function scanGemini(now) {
   const listed = listGeminiTranscripts(BRAIN_DIR, now);
-  const base = {
-    schema: 1,
-    computed_at: new Date(now).toISOString(),
-    scope: "this Mac's Antigravity transcripts",
-    calibration,
-    reset_anchors: anchors,
-  };
-  if (!listed) {
-    // Null, not zero: with no transcript dir there is nothing to count.
-    return { ...base, status: "no_source", w5h: null, w7d: null, pace_7d: null, last_error: configError };
-  }
+  if (!listed) return null;
 
   const idx = readJson(INDEX_PATH);
-  const prev = idx?.version === INDEX_VERSION && idx.files && typeof idx.files === "object" ? idx.files : {};
+  const valid = idx?.version === INDEX_VERSION && isPlainObject(idx.files);
+  const prev = valid ? idx.files : {};
   const files = {};
   const unreadable = [];
   let reparsed = 0;
@@ -196,34 +210,108 @@ export function computeGemini(now = Date.now()) {
   // disk, so skip the write (the common case on a 2-minute tick with no live
   // session).
   const pruned = Object.keys(prev).length !== Object.keys(files).length;
-  if (reparsed > 0 || tailed > 0 || pruned || !idx || idx.version !== INDEX_VERSION) {
-    writeJsonAtomic(INDEX_PATH, { version: INDEX_VERSION, files });
+
+  const parsedById = new Map();
+  for (const [path, entry] of Object.entries(files)) parsedById.set(conversationIdFor(path), effective(entry, GEMINI_CODEC));
+
+  // L4: the link map is derived, so it is rebuilt exactly when the index is
+  // rewritten; a no-op tick reuses the stored one and writes nothing.
+  let links;
+  let linkConflicts;
+  if (reparsed > 0 || tailed > 0 || pruned || !valid) {
+    const built = buildLinkMap(parsedById, valid ? idx.links : null);
+    links = built.links;
+    linkConflicts = built.conflicts;
+    writeJsonAtomic(INDEX_PATH, {
+      version: INDEX_VERSION,
+      files,
+      links: Object.fromEntries(links),
+      link_conflicts: linkConflicts,
+    });
+  } else {
+    links = new Map(isPlainObject(idx.links) ? Object.entries(idx.links) : []);
+    linkConflicts = Number.isInteger(idx.link_conflicts) ? idx.link_conflicts : 0;
   }
 
+  const resolver = makeModelResolver(parsedById, links);
   const entries = [];
   const replies = [];
   const tools = [];
   const incompleteAt = [];
   let badLines = 0;
   let incomplete = 0;
-  for (const entry of Object.values(files)) {
-    const f = effective(entry, GEMINI_CODEC);
-    for (const e of f.entries) entries.push(e);
+  let badLinks = 0;
+  let unmappedHints = 0;
+  let linksResolved = 0;
+  for (const [id, f] of parsedById) {
+    // One resolution per file, and only for a file with untagged calls.
+    let fileModel = null;
+    for (const e of f.entries) {
+      if (e[4]) {
+        entries.push(e);
+        continue;
+      }
+      if (fileModel === null) {
+        fileModel = resolver.resolve(id);
+        if (resolver.viaLink.has(id)) linksResolved += 1;
+      }
+      entries.push([e[0], e[1], e[2], e[3], fileModel]);
+    }
     for (const ts of f.replies) replies.push(ts);
     for (const t of f.tools) tools.push(t);
     for (const ts of f.incompleteAt ?? []) incompleteAt.push(ts);
     badLines += f.badLines;
     incomplete += f.incomplete;
+    badLinks += (f.badLinks ?? 0) + (f.orphanResults ?? 0);
+    unmappedHints += f.unmappedHints ?? 0;
   }
+  return {
+    listed,
+    entries,
+    replies,
+    tools,
+    incompleteAt,
+    incomplete,
+    badLines,
+    missingFiles,
+    unreadable,
+    reparsed,
+    tailed,
+    linkStats: {
+      links: links.size,
+      links_resolved: linksResolved,
+      bad_links: badLinks,
+      link_errors: resolver.counts.link_errors,
+      link_conflicts: linkConflicts,
+      unmapped_hints: unmappedHints,
+    },
+  };
+}
+
+/** Rescan changed transcripts, then sum both windows from the merged index. */
+export function computeGemini(now = Date.now()) {
+  const { calibration, anchors, error: configError } = readGeminiConfig();
+  const base = {
+    schema: 1,
+    computed_at: new Date(now).toISOString(),
+    scope: "this Mac's Antigravity transcripts",
+    calibration,
+    reset_anchors: anchors,
+  };
+  const scan = scanGemini(now);
+  if (!scan) {
+    // Null, not zero: with no transcript dir there is nothing to count.
+    return { ...base, status: "no_source", w5h: null, w7d: null, pace_7d: null, last_error: configError };
+  }
+  const { listed, entries, replies, tools, incompleteAt, incomplete, badLines, missingFiles, unreadable, reparsed, tailed } = scan;
+
   // An unread file, an undated call with unusable counts (it could be in any
   // window), or a dated one inside this window means the sums undercount; say
   // so on the row instead of rendering a short total as exact.
   const undated = incomplete - incompleteAt.length;
-  const weightOpts = !configError && calibration?.model_weights
-    ? { model_weights: calibration.model_weights, basis: calibration.basis }
-    : null;
+  const weights = weightsFor(calibration, configError);
   const windowFor = (periodMs, anchor) => {
-    const w = geminiWindow(entries, now, periodMs, anchor, incompleteAt, replies, weightOpts);
+    const w = geminiWindow(entries, now, periodMs, anchor, incompleteAt, replies, weights);
     return { ...w, partial: missingFiles > 0 || undated > 0 || w.incomplete > 0 };
   };
   const w5h = windowFor(WINDOW_5H_MS, anchors.reset_5h_at);
@@ -253,6 +341,7 @@ export function computeGemini(now = Date.now()) {
       bad_lines: badLines,
       incomplete,
       unreadable,
+      ...scan.linkStats,
     },
     last_error: errors.length ? errors.join("; ") : null,
   };

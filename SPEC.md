@@ -342,6 +342,36 @@ search over weights is C6's bounded grid. No dependency.
 - [ ] Z1: all `tools/check-*.mjs` pass (8 with `check-calibrate.mjs`); no fragments, backticks balanced.
 - [ ] Z2: one real `log` + `fit` round trip on Ivan's transcripts, with the fitted snippet and before/after RMSE recorded in STATUS. Applying it to `config.json` is Ivan's paste.
 
+**Build notes (2026-12-02).** Everything above is implemented in
+`poller/gemini-links.mjs`, `poller/gemini-fit-lib.mjs`,
+`tools/calibrate-gemini.mjs` and edits to `gemini-stats{,-lib}.mjs` /
+`jsonl-tail.mjs`, asserted by `check-gemini-stats.mjs` and the new
+`check-calibrate.mjs`. No box is ticked: the build session could not execute
+node (no `node` on PATH, `/opt/homebrew/bin/node` needs an approval the
+session had no surface for), so no checker has run yet. Decisions and
+deviations:
+- **E0 fixture is synthesized, not captured.** Reading `~/.gemini` was also
+  denied, so `tools/fixtures/gemini-subagent.jsonl` encodes the schema recorded
+  in E0 above (JSON-encoded args, `GENERIC` result line with the id in
+  `content`). S1, the result line's field name, swarm's result line and FIFO
+  order for a multi-spawn response stay **unverified** until a live capture
+  replaces it. The result-line reader looks for the marker in any string field
+  of a `GENERIC` line (depth 3), so a different field name still links.
+- **L1/L2 representation.** Eager in-chunk FIFO is not mergeable: with a spawn
+  still pending at a seam, a later chunk's first result belongs to that older
+  spawn, not to one made in the later chunk. So the codec stores the raw
+  ordered `spawns` ([hint, ts]) and `spawnResults` ([childId, spawns before
+  it]) and derives `links` / `pendingLinks` / `orphanResults` from them with
+  `pairSpawns()` in both parse and merge. Each file record still carries its
+  own `links` and `pendingLinks` (L4); the seam case is asserted.
+- **C5 "kept observations"** for weight identifiability and the `k + 2` count
+  means kept observations in a window whose cap is fitted: a reading in an
+  unfittable window never enters the SSE, so it cannot identify a weight.
+- **`links_resolved`** counts files whose untagged calls got a known model
+  through a link; `bad_links` includes orphan result lines.
+- **L8 and Z2** need real transcripts and a real meter reading; both are
+  outstanding (see STATUS).
+
 **Open questions.**
 - Resolved by E0: the Antigravity UI shows one shared meter (Weekly + 5h) for
   Gemini Models, so `--meter` defaults to `gemini` and weights are shared
