@@ -114,12 +114,17 @@ export function pairSpawns(spawns, results) {
   const links = [];
   let next = 0;
   let orphans = 0;
+  let poisoned = false;
   for (const [childId, before] of results) {
     if (before > next) {
-      // A null on either side is a malformed spawn or an id-less result: it
-      // still consumes its partner so later pairs do not drift, but never links.
+      // An id-less result provably exists, so it consumes its spawn without
+      // linking. A malformed spawn (null) may or may not have produced a result
+      // line, so from there on the alignment is unknown: poison the rest of the
+      // file's pairing and leave those results unlinked (they fall back to
+      // `unknown` and surface in unknown_share).
       const spawn = spawns[next];
-      if (spawn !== null && childId !== null) links.push([childId, spawn[0], spawn[1]]);
+      if (spawn === null) poisoned = true;
+      if (!poisoned && childId !== null) links.push([childId, spawn[0], spawn[1]]);
       next += 1;
     } else {
       orphans += 1;

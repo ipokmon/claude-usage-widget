@@ -523,13 +523,23 @@ try {
       call({ name: "invoke_subagent", args: { Model: "flash" } }), // malformed spawn
       call({ name: "invoke_subagent", args: { Model: '"gpt-9"' } }), // valid, unmapped
       resultLine(NOW - H, "kid-a"), // pairs with the malformed spawn: not linked
-      resultLine(NOW - H, "kid-b"), // pairs with the valid spawn
+      resultLine(NOW - H, "kid-b"), // after a malformed spawn: alignment unknown, not linked
+    ].join("\n")
+  );
+  check("L1: results at or after a malformed spawn are never linked (pairing poisoned)", aligned.links.length === 0, JSON.stringify(aligned));
+  const poison = parseGeminiTranscript(
+    [
+      call({ name: "swarm", args: { action: "run" } }), // bad swarm (not an add)
+      call({ name: "invoke_subagent", args: { Model: '"hydrogen"' } }), // A
+      call({ name: "invoke_subagent", args: { Model: '"neon"' } }), // B
+      resultLine(NOW - H, "kid-A"),
+      resultLine(NOW - H, "kid-B"),
     ].join("\n")
   );
   check(
-    "L1: a valid pair after a malformed spawn still links to the right model",
-    aligned.links.length === 1 && aligned.links[0][0] === "kid-b" && aligned.links[0][1] === "unknown",
-    JSON.stringify(aligned)
+    "L1: [bad swarm, A=hydrogen, B=neon] with [kid-A, kid-B] leaves kid-B unlinked, not mis-linked as hydrogen",
+    !poison.links.some(([id]) => id === "kid-B"),
+    JSON.stringify(poison)
   );
   const chain = new Map();
   const chainLinks = new Map();
@@ -791,7 +801,7 @@ try {
     JSON.stringify(sc)
   );
   let ix = JSON.parse(readFileSync(INDEX, "utf8"));
-  check("L4: index v6 keeps per-file links and the derived top-level map", ix.version === 6&& ix.links[ID(1)]?.parent === "P" && ix.links[ID(1)].hint === "hydrogen" && ix.links[GRAND]?.parent === ID(2) && ix.links[GRAND].hint === "inherit" && Array.isArray(ix.files[fileP].done.links));
+  check("L4: index v6 keeps per-file links and the derived top-level map", ix.version === 6 && ix.links[ID(1)]?.parent === "P" && ix.links[ID(1)].hint === "hydrogen" && ix.links[GRAND]?.parent === ID(2) && ix.links[GRAND].hint === "inherit" && Array.isArray(ix.files[fileP].done.links));
   const OLD_W = ["mode", "input_tokens", "cache_read_tokens", "output_tokens", "total_tokens", "non_cache_tokens", "turns", "incomplete", "oldest_at", "rolloff_at", "window_ms", "partial"];
   check(
     "TW4 at the scanner: no weights -> old window keys plus exactly the L5 keys",

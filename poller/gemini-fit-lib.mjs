@@ -9,9 +9,10 @@
 //   1/cap = sum(X_i p_i) / sum(X_i^2),
 // so the search only walks the weights, on bounded grids (C6).
 //
-// FIXED at 1: the input token weight and the carbon model weight (the scale is
-// otherwise unidentifiable), and the unknown model weight (a mix of models, so
-// a fitted value would fit the log's mix, not a model).
+// HELD, not fitted: the input token weight (reported at its effective held
+// value). FIXED at 1: the carbon model weight (the scale is otherwise
+// unidentifiable) and the unknown model weight (a mix of models, so a fitted
+// value would fit the log's mix, not a model).
 
 import { weightedCount, TOKEN_BASIS_PRESETS, DEFAULT_TOKEN_BASIS, WINDOW_5H_MS, WINDOW_7D_MS } from "./gemini-stats-lib.mjs";
 import { MODEL_KEYS } from "./gemini-links.mjs";
@@ -477,7 +478,7 @@ export function fitLog(lines, { meter = DEFAULT_METER, calibration = null } = {}
   const id = identify(obs, held);
 
   const parameters = {
-    input: { value: 1, fixed: "anchor (token scale)" },
+    input: { value: held.input, fixed: "anchor (token scale)" },
     carbon: { value: 1, fixed: "anchor (model scale)" },
     unknown: { value: 1, fixed: "never fitted: a mix of models" },
   };
