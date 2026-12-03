@@ -169,6 +169,12 @@ small `stats.json` read each; the widget only `cat`s two small files and
 on this section alone) runs before any code; fix the spec, not the code, for
 whatever it flags.
 
+**Revised 2026-12-02 after the plan check.** All 9 Must-fix findings (TW3/TW5
+scope, TW4 vs L5, `partial` misuse in L6, `unknown_share` zero-denominator and
+unit, L4 map bounds, C5 identifiability, C6 tractability, C1/C2 bounds) and the
+Should-fix findings are resolved in the criteria below; the E0 schema verified
+on live transcripts is recorded at the top of Part 2.
+
 **Problem.** The Gemini EST % is still a coarse fit, for three reasons:
 1. *Cache reads are mis-weighted.* `token_basis` picks one fixed field set, so
    `cache_read` counts either 1:1 with fresh input/output (`total_tokens`) or
@@ -191,6 +197,8 @@ from the token-rows section). Any widget change: no new rows, chips or height
 change. Writing `config/config.json` from any tool (it holds the session
 cookie; the fit prints a snippet and Ivan pastes it). Time-correlation guesses
 for child attribution: an unlinked child stays `unknown`, counted and shown.
+The new `by_model`, `unknown_share` and `weight_gap` fields are data only
+(stats.json and the calibration log); the widget does not read them.
 
 ### Performance budget (applies to every criterion below)
 
@@ -205,9 +213,14 @@ poller nothing.
   is one `Map` lookup per *file* (not per entry), done in the existing
   aggregation loop; token weighting is one 3-term dot product per entry,
   replacing the current `rawForBasis` branch.
-- **Index growth is bounded:** one `[childId, hint, ts]` tuple per spawn call,
-  pruned with its child file. stats.json grows by one `by_model` object per
-  window (at most 4 models x 4 counts).
+- **Index growth is bounded:** each file record carries its own `links` (one
+  `[childId, hint, ts]` tuple per matched spawn) and `pendingLinks`, replaced or
+  pruned with that file; the derived top-level `links` map (L4) holds at most
+  one entry per child file in the scan set. stats.json grows per window by one
+  `by_model` object (at most 4 models x 4 counts), `unknown_share` and
+  `weight_gap`.
+- **The calibrator is bounded too** (C6): fit + leave-one-out on 60
+  observations finishes in under 100ms, with an asserted evaluation budget.
 
 ### Part 1: `token_weights`
 
@@ -227,60 +240,100 @@ vector, so there is one formula, not a basis switch plus a weighted path:
 
 - [ ] TW1: `config.gemini.token_weights` `{ input, cache_read, output }`: all three keys required, each a finite number >= 0, not all 0. Anything else is a config error (B3 behaviour: no cap, `last_error` names the key).
 - [ ] TW2: `token_weights` together with an explicit `token_basis` is a config error ("ambiguous: caps would be in two units"), never a silent precedence.
-- [ ] TW3: when `token_weights` or `model_weights` is set, each window carries `weighted_tokens` and `weights: { token, model }` (the vectors actually applied), and `est_*` uses `weighted_tokens` with `basis: "weighted_tokens"` (Rule 3: stored data names the variant; never the preset name once weights were applied).
-- [ ] TW4: with neither set, every `w5h`, `w7d`, `est_*` value is byte-identical to current output on the existing fixtures, and the preset vectors reproduce `rawForBasis` for all five bases (asserted).
-- [ ] TW5: default reference caps (`source: "default_est"`) stay unweighted `non_cache_tokens` whatever weights are configured; they were picked in that unit (B1/B2 unchanged).
-- [ ] TW6: `sumEntries`, `estimateFor` and the calibrator share one exported `weightedCount(inp, cr, out, model, weights)`; no other weighted arithmetic exists in `poller/` or `tools/` (grep-asserted in the checker).
+- [ ] TW3: when `token_weights` or `model_weights` is set, each window carries `weighted_tokens` and `weights: { token, model }` (the vectors actually applied). Only an `est_*` whose cap is `source: "calibrated_est"` uses `weighted_tokens`, with `basis: "weighted_tokens"` (Rule 3: stored data names the variant; never the preset name once weights were applied). A window on its default cap follows TW5 whatever weights are set.
+- [ ] TW4: with neither set, every field `w5h`, `w7d` and `est_*` carry today is byte-identical to current output on the existing fixtures, and no `weighted_tokens` / `weights` key appears. The only additions are L5's `by_model`, `unknown_share`, `weight_gap` (always present, so the shape never depends on config) and L5's new `scanned` counters. The checker compares the pre-change key set field by field and asserts the added key set exactly. The preset vectors reproduce `rawForBasis` for all five bases (asserted against a copy of the pre-change function kept in the checker, since TW6 removes it from `poller/`).
+- [ ] TW5: default reference caps (`source: "default_est"`) stay measured in unweighted `non_cache_tokens` (`basis: "non_cache_tokens"`, `used` = the window's `non_cache_tokens`) whatever weights are configured; they were picked in that unit (B1/B2 unchanged). Asserted with both weight blocks set and one window uncapped.
+- [ ] TW6: `sumEntries`, `estimateFor` and the calibrator share one exported `weightedCount(inp, cr, out, model, weights)` in `poller/gemini-stats-lib.mjs`. The checker strips `//` and `/* */` comments from every `poller/*.mjs` and `tools/*.mjs` except `tools/check-*.mjs`, then asserts `WEIGHTED_ARITH_RE = /\b(?:input|cache_read|output)(?:_tokens)?\s*\*|\*\s*(?:[\w$]+\.)*(?:input|cache_read|output)(?:_tokens)?\b|model_weights\s*\[[^\]]*\]\s*\*|\*\s*model_weights\s*\[/` matches only inside the body of `export function weightedCount(` (that line through the first following line that is exactly `}`), and that `rawForBasis` has zero matches. A tripwire for the obvious re-implementation, not a proof; review covers the rest.
 - [ ] TW7: README and `config.example.json` `_gemini_help` document `token_weights`, the preset table, and that caps are in weighted units once weights are set.
 
 ### Part 2: subagent / swarm model attribution
 
-**Assumptions (each verified in E0 before code; a wrong one stops the build
-and comes back to this section).**
-- S1: a child conversation's transcript lives at `<brain>/<childId>/...`, so
-  its directory name is its `conversationId`.
-- S2: the parent's `PLANNER_RESPONSE` `tool_calls` entry carries the requested
-  model as `Model` for `invoke_subagent` and `model` for `swarm` (per child
-  for a multi-child swarm). An absent value or the literal `inherit` means the
-  parent's model at the moment of the call.
-- S3: the child `conversationId` is recoverable from the parent transcript,
-  either in the call's arguments or on a later line (the tool result) tied to
-  the call by a call id. If neither holds, Part 2 ships as `unknown_share`
-  reporting only and the gap goes to the CEO.
+**E0 schema, verified 2026-12-02 on live Antigravity transcripts.**
+- `invoke_subagent`: a `PLANNER_RESPONSE` line's `tool_calls` holds
+  `{ name: "invoke_subagent", args: { Model: "\"flash\"" | "\"inherit\"" | ... } }`.
+  Arg values are **JSON-encoded strings** (one `JSON.parse` yields the model
+  name); an omitted `Model` means inherit. `flash` maps to `hydrogen`. A later
+  `GENERIC` line carries
+  `Created the following subagent: { "conversationId": "<uuid>", ... }`.
+- `swarm`: `args.action` is `"\"add\""`; `args.model` is optional (omitted
+  means inherit), same encoding.
+- Antigravity shows **one shared usage meter** for Gemini Models, with a Weekly
+  limit and a 5h limit. One meter means token and model weights are shared by
+  both windows, and `model_weights` is fittable only as weights relative to
+  carbon (C5). This closes the former open question.
+
+**Assumptions after E0 (a wrong one stops the build and comes back to this
+section).**
+- S1 (to verify in the E0 fixture): a child conversation's transcript lives at
+  `<brain>/<childId>/...`, so its directory name is its `conversationId`.
+- S2 (verified, above): the requested model is `args.Model` for
+  `invoke_subagent`, `args.model` for `swarm` `add`; absent or `inherit` means
+  the parent's model at the moment of the call.
+- S3 (verified for `invoke_subagent`): the child id is not in the call's args
+  but on the later `GENERIC` result line, which carries no call id. Pairing is
+  therefore by order: each `Created the following subagent:` line is matched to
+  the oldest unmatched spawn call earlier in the same file (FIFO). This assumes
+  result lines appear in call order when one response makes several spawn
+  calls; the E0 fixture includes such a response if one exists in the live
+  transcripts, otherwise STATUS records the ordering as unverified. `swarm`
+  `add` is assumed to emit the same result line, checked in the fixture; if it
+  does not, swarm children stay `unknown`, STATUS records the shape, and Part 2
+  still ships for `invoke_subagent`.
 - S4: a parent is written at or after the moment it spawns a child, so the
   15-day cutoff that keeps a child in scan keeps its parent in scan too, except
   a parent abandoned more than 8 days before its child's last in-window call.
-  The persisted link map (L4) covers that case.
+  The retained entries of the derived link map (L4) cover that case.
 
-- [ ] E0: a redacted fixture (`tools/fixtures/gemini-subagent.jsonl`: UUIDs and paths replaced, no prompt text) captured from one real `invoke_subagent` and one real `swarm` call pins the exact field paths for S2/S3. The codec reads only those paths.
-- [ ] L1: `parseGeminiTranscript` emits `links: [[childId, hint, ts]]`; `hint` is a `normalizeGeminiModel` key, the file's `currentModel` for an inherit, or the literal `"inherit"` when the chunk has no selection yet. Malformed spawn calls (no child id, non-string model) are counted in `bad_links`, never linked.
-- [ ] L2: mergeability holds (P1 contract): `merge(parse(a), parse(b))` equals `parse(a + b)` for every line-boundary split of the E0 fixture, including a split between a spawn call and the line carrying its child id (unmatched calls carried as `pendingLinks` and matched in `merge`) and a split before the parent's first selection (`"inherit"` resolved from `a.lastModel`, exactly as entries are).
-- [ ] L3: resolution for a file's entries tagged `""` (no in-file selection yet): (1) the file's own selection where present (in-file always wins), (2) the link hint for this file's `conversationId`, (3) for `"inherit"`, the parent's resolved model at the spawn `ts`, walking up the chain, (4) `unknown`. Depth capped at `MAX_LINK_DEPTH = 8`; a cycle or the cap resolves to `unknown` and is counted in `scanned.link_errors`.
-- [ ] L4: `gemini-index.json` keeps a top-level `links` map `childId -> { parent, hint, ts }`, updated only from files read this tick (so the no-op skip is untouched) and pruned only when its child file leaves the scan set. Index v4 -> v5; the first run after upgrade rebuilds once.
-- [ ] L5: each window gains `by_model: { <model>: { input_tokens, cache_read_tokens, output_tokens, turns } }` and `unknown_share` = unknown-model `non_cache_tokens` / window `non_cache_tokens`, `null` (not 0) for an empty window (Rule 1). `scanned` gains `links`, `links_resolved`, `bad_links`, `link_errors`.
-- [ ] L6: an unknown-model entry uses `model_weights.unknown` when set. With `model_weights` set, no `unknown` key and `unknown_share > 0`, the window is `partial` with reason `unweighted_unknown_model` (today `sumEntries` silently weights unknown as 1).
-- [ ] L7: P1-P3 still pass, plus a perf assertion on a fixture tree with one live parent and one live child: a no-op tick reads 0 transcript bytes and writes no index; an append tick reads only the appended bytes plus the 64-byte seam (byte counter on `readRange` in the checker).
-- [ ] L8: on real transcripts, the 7d `unknown_share` is recorded in STATUS before and after (baseline ~20% on 2026-12-02). Target < 2%; if missed, STATUS lists the unmatched spawn shapes. Recorded, not a pass threshold, because the reachable share depends on S3 (Rule 4).
+- [ ] E0: a redacted fixture (`tools/fixtures/gemini-subagent.jsonl`: UUIDs and paths replaced, no prompt text) captured from real calls: one `invoke_subagent` with `Model` set, one with `Model` omitted, and one `swarm` `add`, each with its result line. It pins the paths above and S1. The codec reads only `tool_calls[].name`, `tool_calls[].args.{Model, model, action}` and the `conversationId` inside the JSON after `Created the following subagent:`.
+- [ ] L1: `parseGeminiTranscript` emits `links: [[childId, hint, ts]]`, `ts` the spawn call's `PLANNER_RESPONSE` timestamp. The model arg is `JSON.parse`d once, then mapped through `SUBAGENT_MODEL_ALIASES = { flash: "hydrogen" }` and `normalizeGeminiModel`. `hint` is that key; for an omitted arg or `inherit`, the file's `currentModel`, or the literal `"inherit"` when the chunk has no selection yet. A name `normalizeGeminiModel` maps to `unknown` is linked with hint `unknown` and counted in `scanned.unmapped_hints`. Malformed spawns are counted in `bad_links`, never linked: arg not valid JSON, parsed value not a string, a result line with no parseable `conversationId`, a result line with no pending call.
+- [ ] L2: mergeability holds (P1 contract): `merge(parse(a), parse(b))` equals `parse(a + b)` for every line-boundary split of the E0 fixture, including a split between a spawn call and its result line (unmatched calls carried in order as `pendingLinks` and matched FIFO in `merge`) and a split before the parent's first selection (`"inherit"` resolved from `a.lastModel`, exactly as entries are).
+- [ ] L3: resolution for a file's entries tagged `""` (no in-file selection yet), done once per file: (1) the file's own selection where present (in-file always wins), (2) the hint from the derived `links` map (L4) for this file's `conversationId`, (3) for hint `"inherit"`, the parent file's own file-level resolution of its `""` entries (this procedure, recursively); a parent no longer in the index (pruned) gives `unknown`, (4) `unknown`. Depth capped at `MAX_LINK_DEPTH = 8`; a cycle or the cap resolves to `unknown` and is counted in `scanned.link_errors`. Resolution runs before aggregation and never yields `""`.
+- [ ] L4: each file record in `gemini-index.json` keeps its own `links` and `pendingLinks`; these are the source of truth, replaced on a full re-parse and extended on an append. The top-level `links` map `childId -> { parent, hint, ts }` is derived: on any tick that read or pruned a file it is rebuilt as the union of (a) every indexed file's per-file links and (b) previous top-level entries whose parent file has left the index (the S4 case), then every entry whose child is not in the scan set is dropped. So a full re-parse that loses a link removes it, the map holds at most one entry per child file in the scan set, and a no-op tick neither rebuilds nor writes (P3). Two parents claiming one child: earliest `ts` wins, then the lexicographically smaller parent id; each loser is counted in `scanned.link_conflicts`. Index v4 -> v5; the first run after upgrade rebuilds once.
+- [ ] L5: each window gains `by_model: { <model>: { input_tokens, cache_read_tokens, output_tokens, turns } }` (keys from `carbon`, `hydrogen`, `neon`, `unknown`; never `""`, per L3; a model with no entries in the window is absent), `unknown_share` = unknown-model `total_tokens` / window `total_tokens` (all three counts, so the share does not move when `token_basis` or weights change), and `weight_gap` (L6). `unknown_share` is `null` whenever the denominator is 0, including the idle branch of `sessionAnchoredTotals`, which carries `by_model: {}`, `unknown_share: null`, `weight_gap: null` (Rule 1: no tokens is not 0% unknown). `scanned` gains `links`, `links_resolved`, `bad_links`, `link_errors`, `link_conflicts`, `unmapped_hints`.
+- [ ] L6: an unknown-model entry is weighted by `model_weights.unknown` when set, else 1.0 (today's implicit behaviour, made explicit). With `model_weights` set, no `unknown` key and the window's unknown `total_tokens` > 0, the window's `weight_gap` is `"unweighted_unknown_model"`; otherwise `null`. `partial` is not touched: it stays strictly "this window undercounts", so `pace_7d` (R3) and the fit's `partial` skip (C4) are unchanged by L6.
+- [ ] L7: P1-P3 still pass, plus a perf assertion on a fixture tree with one live parent and one live child: a no-op tick reads 0 transcript bytes and writes no index; an append tick reads exactly the appended bytes plus the 64-byte seam. Test seam: `jsonl-tail.mjs` exports `readStats()` (cumulative `{ bytes, calls }`) and `resetReadStats()`, incremented by every transcript read in that module (the `readRange` tail path and the `readFileSync` full path). A plain counter, no env var and no behaviour change; it exists because the checker cannot reach the module-private `readRange`.
+- [ ] L8: on real transcripts, the 7d `unknown_share` (L5's `total_tokens` unit) is recorded in STATUS before and after. The informal ~20% baseline from 2026-12-02 had no recorded unit, so the before value is re-measured in this unit before any code change. Target < 2%; if missed, STATUS lists the unmatched spawn shapes. Recorded, not a pass threshold, because the reachable share depends on S1/S3 (Rule 4).
 
 ### Part 3: calibration log + fit (`tools/calibrate-gemini.mjs`)
 
-**What is fitted.** Per meter, with the `input` token weight and the `carbon`
-model weight fixed at 1 (the scale is otherwise unidentifiable): `cap_5h`,
-`cap_7d`, `token_weights.cache_read`, `token_weights.output`, and
-`model_weights` for every other model with tokens in the log. For a fixed
-weight vector each cap has a closed-form least-squares solution
-(`1/cap = Σ X_i·p_i / Σ X_i²`, `X_i` the weighted tokens of observation `i`,
-`p_i` its used fraction), so the fit is a deterministic grid over the weights
-with caps solved inside it. No dependency, no iterative optimizer.
+**What is fitted.** Per meter (one shared `gemini` meter, E0): one weight
+vector shared by both windows and one cap per window. Fixed at 1, because the
+scale is otherwise unidentifiable or the quantity is not one model: the `input`
+token weight, the `carbon` model weight (the anchor) and the `unknown` model
+weight. Fitted where identifiable (C5): `cap_5h`, `cap_7d`,
+`token_weights.cache_read`, `token_weights.output`, `model_weights.hydrogen`,
+`model_weights.neon`. `unknown` is never fitted: it is a mix of models, so a
+single fitted weight would fit the log's mix, not a model; it enters at 1.0 and
+`fit` reports each observation's `unknown_share`, flagging `unknown_heavy`
+above `UNKNOWN_HEAVY_SHARE = 0.10`.
 
-- [ ] C1: `log` subcommand: `node tools/calibrate-gemini.mjs log --window 5h|7d --pct-left N --resets-in 2h13m [--at ISO] [--meter NAME] [--exhausted] [--note TEXT]`. `--at` defaults to now and must carry a timezone; `--pct-left` is 0-100; `--resets-in` accepts `d`/`h`/`m`/`s` parts. Invalid input exits non-zero naming the flag, and nothing is appended.
-- [ ] C2: the observed window comes from the UI, never from config anchors: `window_end = at + resets_in`, `window_start = window_end - period`. The line records the sum over `[window_start, at]` from a fresh scan (the same exported scan `computeGemini` uses, so it updates the index exactly as a tick would) as `by_model x { input, cache_read, output }`, plus `turns`, `incomplete`, `partial`, `unknown_share`.
-- [ ] C3: each line is one JSON object `{ schema: 1, logged_at, at, window, meter, pct_left, pct_left_precision: 0.5, resets_in_s, window_start, window_end, exhausted, breakdown, config_weights, index_version, note }`, appended with `O_APPEND` to `cache/calibration-log.jsonl` (path from `dirname(CACHE_PATH)`, so `CLAUDE_USAGE_CACHE` redirects it in the checker). Existing lines are never rewritten. No cookie, path, prompt text or conversation id is written.
-- [ ] C4: `fit` subcommand reads the log and skips, with a named reason per line: malformed, other `schema`, `partial`, or under `MIN_USED_PCT = 10` used (a 1% reading is dominated by the ±0.5pp UI rounding). With more than one `meter` in the log, `--meter` is required.
-- [ ] C5: a parameter is fitted only if identifiable. A model with no tokens in any kept observation, `cache_read` with no variation across kept observations, or a window with no kept observation is reported `null` with a named reason (`not identifiable: ...`), never a grid default. Fewer kept observations than free parameters + 2 gives `insufficient_observations` and no fit.
-- [ ] C6: grid bounds are named constants with a one-line rationale each: `cache_read` 0 to 1 step 0.05, `output` 0.25 to 8 in quarter-octave steps, other models 0.1 to 2 step 0.05 relative to carbon. A best fit on a grid edge is flagged `at_bound`.
-- [ ] C7: `fit` prints JSON: the proposed `gemini` snippet (caps, `token_weights`, `model_weights`), RMSE and max residual in pp, per-observation residuals, leave-one-out RMSE (overfit check), and the same metrics for the currently configured weights so the two compare directly. `--exhausted` lines enter as `pct_left = 0`. `fit` never writes `config/config.json`.
-- [ ] C8: a checker (`tools/check-calibrate.mjs`, so `check-gemini-stats.mjs` stays focused) asserts C1-C7 on a synthetic log generated from known caps and weights: the fit recovers them within one grid step, a non-identifiable model comes back `null`, a mixed-meter log without `--meter` exits non-zero, and a bad flag appends nothing.
+For a fixed weight vector, observation `i`'s weighted tokens are
+`X_i = Σ_m mw_m (in_im + cr·cr_im + out·out_im)`, from the per-model component
+sums the log already stores, and each cap has a closed-form least-squares
+solution over that window's kept observations,
+`1/cap = Σ X_i·p_i / Σ X_i²` (`p_i` the used fraction). `Σ X_i² = 0` gives that
+cap `null`, `not identifiable: zero weighted tokens`, never a division. The
+search over weights is C6's bounded grid. No dependency.
+
+- [ ] C1: `log` subcommand: `node tools/calibrate-gemini.mjs log --window 5h|7d (--pct-left N | --exhausted) --resets-in 2h13m [--at ISO] [--meter NAME] [--note TEXT]`. Exactly one of `--pct-left` / `--exhausted`; both or neither is an error. `--meter` defaults to `gemini` (the one shared meter, E0). `--at` defaults to now, must carry a timezone, and must satisfy `now - 8d <= at <= now` (a future `at` is a typo; an older one puts the 7d window's start past the 15-day scan horizon). `--pct-left` is a finite number 0-100. `--resets-in` accepts `d`/`h`/`m`/`s` parts and must satisfy `0 < resets_in <= period` (5h or 7d). Invalid input exits non-zero naming the flag, and nothing is appended.
+- [ ] C2: the observed window comes from the UI, never from config anchors: `window_end = at + resets_in`, `window_start = window_end - period`. The UI shows `resets in` to the minute, so `window_start` is uncertain by up to 60s; recorded as `resets_in_precision_s: 60` and not corrected (it moves at most the calls in that minute, which the residuals absorb). The line records the sum over `[window_start, at]` from a fresh scan (the same exported scan `computeGemini` uses, so it updates the index exactly as a tick would) as `by_model x { input, cache_read, output }`, plus `turns`, `incomplete`, `partial`, `unknown_share`. A `log` overlapping a launchd tick races on `gemini-index.json`; both write through the existing pid-unique temp file + rename, so the result is one complete index (last writer wins), a lost update only costs a re-read next tick, and the logged line comes from `log`'s own scan result either way.
+- [ ] C3: each line is one JSON object `{ schema: 1, logged_at, at, window, meter, pct_left, pct_left_precision: 0.5, resets_in_s, resets_in_precision_s: 60, window_start, window_end, exhausted, breakdown, config_weights, index_version, note }` (`pct_left: null` when `exhausted: true`), appended with `O_APPEND` to `cache/calibration-log.jsonl` (path from `dirname(CACHE_PATH)`, so `CLAUDE_USAGE_CACHE` redirects it in the checker). Existing lines are never rewritten. No cookie, path, prompt text or conversation id is written.
+- [ ] C4: `fit [--meter NAME]` (default `gemini`) reads the log and skips, with a named reason per line: malformed, other `schema`, other `meter`, `partial`, or under `MIN_USED_PCT = 10` used (a 1% reading is dominated by the ±0.5pp UI rounding). `weight_gap` does not skip a line: the fit uses raw per-model counts, not configured weights.
+- [ ] C5: a parameter is fitted only if identifiable, checked on the kept observations before the search; otherwise it is `null` with a named reason (`not identifiable: ...`), never a grid default, held during the search at its configured value (else 1.0) and omitted from the snippet.
+  - Model weights need `carbon` tokens in at least one kept observation (with none, every model weight is `null`, `not identifiable: no carbon anchor`), the model's own tokens in at least one, and its share of each observation's `total_tokens` to vary: max - min share >= `MIN_SHARE_SPREAD = 0.10` (a constant share is collinear with the cap).
+  - `cache_read` and `output` need the same spread on that component's share of `total_tokens`.
+  - Rank: the kept observations' first-order design matrix (columns: all-model `input` sum as the anchor, then the `cache_read` sum, `output` sum, and each candidate model's `total_tokens`, for the parameters still candidates) must have full column rank by Gaussian elimination with partial pivoting at relative tolerance `RANK_TOL = 1e-9`. A dependent column drops its parameter (`not identifiable: collinear`), checked in the fixed order cache_read, output, hydrogen, neon so the result is deterministic.
+  - Each cap needs at least `MIN_OBS_PER_CAP = 2` kept observations in its window and `Σ X_i² > 0`.
+  - Count: `k` = identifiable weights + caps fitted. The 5h and 7d windows share every weight, so each weight counts once and each window adds one cap. Fewer than `k + 2` kept observations across both windows gives `insufficient_observations` and no fit.
+- [ ] C6: the search runs under an explicit budget:
+  - Grids are named constants with a one-line rationale each: `cache_read` 0 to 1 step 0.05 (21 points), `output` 2^-2 to 2^3 in quarter-octave steps (21), other models 0.1 to 2 step 0.05 relative to carbon (39).
+  - Per-observation, per-model component sums are precomputed once into a dense array. Within a 1-D scan of one weight, `X_i = A_i + w·B_i` with `A_i`, `B_i` computed once per scan, so each grid point costs O(observations): both caps closed-form plus the SSE summed over both windows.
+  - Coarse pass: the joint grid over identifiable weights at every 4th point (at most 6 x 6 x 10 x 10 = 3,600 evaluations). Its best point starts coordinate descent on the full grid: each sweep scans every identifiable weight's full grid with the others held, until a sweep changes nothing or `MAX_SWEEPS = 10` (at most 1,200 grid points per fit). Ties break to the lower grid index, so the fit is deterministic.
+  - Leave-one-out refits run coordinate descent only, warm-started from the full fit.
+  - `MAX_FIT_OBS = 200` kept observations (newest kept, the cut reported). The evaluation count is returned and asserted <= 3,600 + 1,200 x (1 + N); fit + LOO on a 60-observation synthetic log finishes in under 100ms (median of 3 runs).
+  - A best fit on a grid edge is flagged `at_bound`.
+- [ ] C7: `fit` prints JSON: the proposed `gemini` snippet (caps, `token_weights`, `model_weights`; null parameters omitted and listed with reasons), RMSE and max residual in pp, per-observation residuals with `unknown_share` and `unknown_heavy`, leave-one-out RMSE (overfit check), the evaluation count, and the same metrics for the currently configured weights so the two compare directly. `--exhausted` lines enter as used fraction 1.0 (`pct_left = 0`). That reading is censored (true use >= cap at the 429): if accepted calls kept landing after the meter hit 0, `X_i` overstates use-at-cap and biases the cap high, so exhausted residuals are flagged in the table. `fit` never writes `config/config.json`.
+- [ ] C8: a checker (`tools/check-calibrate.mjs`, so `check-gemini-stats.mjs` stays focused) asserts C1-C7 on a synthetic log generated from known caps and weights: the fit recovers them within one grid step; a constant-share model, a log with no carbon tokens, and a zero-token window come back `null` with their reasons; a mixed-meter log fits only the selected meter and names the skipped lines; the evaluation budget and the 100ms bound hold; and each bad input (`--exhausted` with `--pct-left`, neither, future `--at`, `--at` older than 8d, `--resets-in 0` or over the period, out-of-range `--pct-left`) exits non-zero and appends nothing.
 - [ ] C9: README gains a short "Calibrating Gemini" section: when to log a reading, the two commands, how to read the fit output.
 
 ### Closing criteria
@@ -288,8 +341,10 @@ with caps solved inside it. No dependency, no iterative optimizer.
 - [ ] Z2: one real `log` + `fit` round trip on Ivan's transcripts, with the fitted snippet and before/after RMSE recorded in STATUS. Applying it to `config.json` is Ivan's paste.
 
 **Open questions.**
-- Does the Antigravity UI show one shared meter or one per model? `--meter`
-  supports either; the answer decides whether `model_weights` is fittable at
-  all. Ask when logging the first reading.
+- Resolved by E0: the Antigravity UI shows one shared meter (Weekly + 5h) for
+  Gemini Models, so `--meter` defaults to `gemini` and weights are shared
+  across windows.
 - Can `swarm` children spawn their own children (depth > 1)? L3 handles
   either case.
+- S1, swarm's result line and FIFO ordering for multi-spawn responses are
+  checked while building the E0 fixture, not CEO questions.
