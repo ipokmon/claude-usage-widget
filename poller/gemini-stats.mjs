@@ -25,9 +25,10 @@
 // fixed [window_start, resets_at) on that schedule (advanceWindow), with a
 // `resets in` on the row and, for 7d, a pace line.
 //
-// MODELS: calls are tagged by the transcript's Model Selection; a subagent /
-// swarm child without one takes the model its parent requested for it
-// (poller/gemini-links.mjs, SPEC L1-L5). Links ride the same per-file parse,
+// MODELS: calls are tagged by per-turn PLANNER_RESPONSE `model` (Orchestrator)
+// falling back to the transcript's Model Selection; a subagent / swarm child
+// without one takes the model its parent requested for it (poller/gemini-links.mjs,
+// SPEC L1-L5). Links ride the same per-file parse, so they cost no extra file read.
 // so they cost no extra file read. Each window reports `by_model` and
 // `unknown_share`; `token_weights` / `model_weights` add `weighted_tokens`
 // through the one weightedCount() definition.
@@ -63,8 +64,9 @@ const STATS_PATH = join(dirname(CACHE_PATH), "stats.json");
 export const INDEX_PATH = join(dirname(CACHE_PATH), "gemini-index.json");
 // v5 adds subagent spawns / links to each file's parse and the derived
 // top-level `links` map (SPEC L4); v6 stores null placeholders for malformed
-// spawns. An older index is discarded and rebuilt once.
-export const INDEX_VERSION = 6; // v6: null placeholders for malformed spawns
+// spawns; v7 adds per-turn PLANNER_RESPONSE `e.model` attribution (Orchestrator).
+// An older index is discarded and rebuilt once.
+export const INDEX_VERSION = 7; // v7: per-turn PLANNER_RESPONSE e.model attribution (Orchestrator)
 const TRANSCRIPT_SEGMENTS = [".system_generated", "logs", "transcript.jsonl"];
 
 /** The 5h window moves turn by turn; two minutes keeps it fresh at ~nil cost. */

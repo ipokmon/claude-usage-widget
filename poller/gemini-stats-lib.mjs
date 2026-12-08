@@ -100,9 +100,12 @@ export function normalizeGeminiModel(raw) {
  * tuples (compact because the index persists them). A corrupt line, usually a
  * half-written last line of a live session, is counted and skipped.
  *
- * `model` is tracked from `<USER_SETTINGS_CHANGE>` Model Selection lines in
- * `USER_INPUT` entries (`""` before the first selection in a chunk so
- * `mergeGeminiParts(parse(a), parse(b))` equals `parse(a + b)`).
+ * `model` is tracked per turn from `e.model` on `PLANNER_RESPONSE` (written by
+ * Antigravity / Orchestrator) with fallback to `<USER_SETTINGS_CHANGE>` Model
+ * Selection lines in `USER_INPUT` entries (`""` before the first selection in a
+ * chunk so `mergeGeminiParts(parse(a), parse(b))` equals `parse(a + b)`).
+ * `e.model` does not mutate `currentModel`, so a turn without `e.model` still
+ * falls back to `<USER_SETTINGS_CHANGE>` or parent-link attribution.
  *
  * Also returns, for the combined streak / top tool / peak hour: `replies`, the
  * timestamp of every dated PLANNER_RESPONSE (a turn counts as activity even
@@ -159,6 +162,8 @@ export function parseGeminiTranscript(text) {
       continue;
     }
     const ts = Date.parse(e.created_at ?? "");
+    const lineModel = typeof e.model === "string" && e.model.trim() ? normalizeGeminiModel(e.model) : "";
+    const entryModel = lineModel || currentModel;
     const calls = Array.isArray(e.tool_calls) ? e.tool_calls : [];
     for (const c of calls) {
       const spawn = classifySpawn(c, normalizeGeminiModel);
@@ -169,7 +174,7 @@ export function parseGeminiTranscript(text) {
         continue;
       }
       if (spawn.unmapped) unmappedHints += 1;
-      spawns.push([spawn.model ?? (currentModel || INHERIT), Number.isNaN(ts) ? null : ts]);
+      spawns.push([spawn.model ?? (entryModel || INHERIT), Number.isNaN(ts) ? null : ts]);
     }
     if (!Number.isNaN(ts)) {
       replies.push(ts);
@@ -183,7 +188,7 @@ export function parseGeminiTranscript(text) {
       if (!Number.isNaN(ts)) incompleteAt.push(ts);
       continue;
     }
-    entries.push([ts, inp, cr, out, currentModel]);
+    entries.push([ts, inp, cr, out, entryModel]);
   }
   return finishParse({ entries, replies, tools, badLines, incomplete, incompleteAt, lastModel: currentModel, spawns, spawnResults, badLinks, unmappedHints });
 }

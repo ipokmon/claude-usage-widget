@@ -32,6 +32,7 @@
 3. Glance at the tool bubble on the real desktop in daytime (verified only in mirror clones; hidden at night).
 
 ## Session log (newest first, 1-2 lines each)
+- 2026-12-08: Per-turn `PLANNER_RESPONSE.model` attribution (index v7) so Orchestrator executor turns (`hydrogen`) are weighted at 0.1 instead of inheriting the planner's `neon` selection; `est_5h` dropped 182% -> 44%, `est_7d` 160% -> 48%, `unknown_share` -> 0. Logged 2026-12-08 16:09Z UI readings.
 - 2026-12-02: Built SPEC "Gemini token accuracy & calibration" (token_weights, subagent links, calibrator CLI). All 8 checkers green; R2 QA PASS WITH ISSUES.
 - 2026-12-02: Phase 3 slice 3a, Claude-off auto-hide. Widget hides the Claude rows when launchd reports `com.claude-usage-poller` unloaded (new `@@CW_POLLER@@` segment of `command`), `usage.json` is missing, or launchctl is unreadable and the cache is >24h old; needs Gemini rows to show, keeps `source: "manual"` entries visible, never hides on a loaded-but-failing poller. Collapsed card 284.5px / 301.5px (Claude-on 367.5 / 384.5), server-monitor `top` 289.5 / 306.5 (derived from CSS, not measured). All `tools/check-*.mjs` green. Open design gap for Dec 27: unloading the poller also stops Gemini scans (needs separate Gemini launchd job or poller flag).
 - 2026-12-02: Added per-turn Gemini model tracking (`carbon`/`hydrogen`/`neon`, index v4) and optional `gemini.model_weights` (`1.0` Carbon / `0.4` Hydrogen, calibrated `93.8M` 5h / `399.4M` 7d) so quota estimates stay accurate across model switches.

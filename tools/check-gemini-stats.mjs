@@ -298,6 +298,63 @@ try {
   );
   check("normalizeGeminiModel maps Carbon/Hydrogen/Neon/unknown", normalizeGeminiModel("Gemini 4 Carbon (Medium)") === "carbon" && normalizeGeminiModel("Gemini 4 Hydrogen (Medium)") === "hydrogen" && normalizeGeminiModel("Gemini 4 Neon (Medium)") === "neon" && normalizeGeminiModel("") === "unknown");
 
+  // Orchestrator per-turn PLANNER_RESPONSE e.model attribution
+  const plannerWithModel = (ms, inp, cr, out, modelVal, toolCalls) =>
+    JSON.stringify({
+      type: "PLANNER_RESPONSE",
+      created_at: iso(ms),
+      ...(modelVal !== undefined ? { model: modelVal } : {}),
+      input_tokens: inp,
+      cache_read_tokens: cr,
+      output_tokens: out,
+      ...(toolCalls ? { tool_calls: toolCalls } : {}),
+    });
+  const orchLines = [
+    modelMsg("Gemini 4 Neon (Medium)", NOW - H),
+    plannerWithModel(NOW - 50 * 60 * 1000, 100, 0, 10, "gemini-4-neon-medium"),
+    plannerWithModel(NOW - 40 * 60 * 1000, 200, 0, 20, "gemini-4-hydrogen-medium"),
+    plannerWithModel(NOW - 30 * 60 * 1000, 300, 0, 30, "gemini-4-hydrogen-tiered-high"),
+    plannerWithModel(NOW - 20 * 60 * 1000, 400, 0, 40),
+  ];
+  const orchParsed = parseGeminiTranscript(orchLines.join("\n"));
+  check(
+    "Orchestrator per-turn e.model overrides USER_INPUT and falls back when absent",
+    JSON.stringify(orchParsed.entries.map((e) => e[4])) === JSON.stringify(["neon", "hydrogen", "hydrogen", "neon"]),
+    JSON.stringify(orchParsed.entries.map((e) => e[4])),
+  );
+  const edgeParsed = parseGeminiTranscript([
+    modelMsg("Gemini 4 Neon (Medium)", NOW - H),
+    plannerWithModel(NOW - 50 * 60 * 1000, 10, 0, 1, "claude-opus-5-5-medium"),
+    plannerWithModel(NOW - 40 * 60 * 1000, 10, 0, 1, "gemini-4-oxygen-medium"),
+    plannerWithModel(NOW - 30 * 60 * 1000, 10, 0, 1, ""),
+    plannerWithModel(NOW - 20 * 60 * 1000, 10, 0, 1, "  "),
+    plannerWithModel(NOW - 10 * 60 * 1000, 10, 0, 1, null),
+    plannerWithModel(NOW - 5 * 60 * 1000, 10, 0, 1, 123),
+  ].join("\n"));
+  check(
+    "unrecognized e.model maps to unknown; blank/non-string falls back to currentModel",
+    JSON.stringify(edgeParsed.entries.map((e) => e[4])) === JSON.stringify(["unknown", "unknown", "neon", "neon", "neon", "neon"]),
+    JSON.stringify(edgeParsed.entries.map((e) => e[4])),
+  );
+  const oa = [modelMsg("Gemini 4 Neon (Medium)", NOW - H), plannerWithModel(NOW - 50 * 60 * 1000, 10, 0, 1, "gemini-4-hydrogen-medium")];
+  const ob = [plannerWithModel(NOW - 40 * 60 * 1000, 20, 0, 2, "gemini-4-hydrogen-tiered-high"), plannerWithModel(NOW - 30 * 60 * 1000, 30, 0, 3)];
+  check(
+    "mergeGeminiParts preserves Orchestrator per-turn e.model and fallback across seam",
+    JSON.stringify(mergeGeminiParts(parseGeminiTranscript(oa.join("\n") + "\n"), parseGeminiTranscript(ob.join("\n")))) ===
+      JSON.stringify(parseGeminiTranscript([...oa, ...ob].join("\n"))),
+  );
+  const spawnOnExec = parseGeminiTranscript([
+    modelMsg("Gemini 4 Neon (Medium)", NOW - H),
+    plannerWithModel(NOW - 40 * 60 * 1000, 10, 0, 1, "gemini-4-hydrogen-medium", [
+      { name: "invoke_subagent", args: { Model: JSON.stringify("inherit") } },
+    ]),
+  ].join("\n"));
+  check(
+    "spawn on executor turn with inherit records executor model hint (hydrogen)",
+    JSON.stringify(spawnOnExec.pendingLinks.map((s) => s[0])) === JSON.stringify(["hydrogen"]),
+    JSON.stringify(spawnOnExec.pendingLinks),
+  );
+
   // --- calibration -----------------------------------------------------------
   console.log("calibration");
   check("no gemini block -> uncalibrated", readCalibration({}).calibration === null && readCalibration({}).error === null);
@@ -801,7 +858,7 @@ try {
     JSON.stringify(sc)
   );
   let ix = JSON.parse(readFileSync(INDEX, "utf8"));
-  check("L4: index v6 keeps per-file links and the derived top-level map", ix.version === 6 && ix.links[ID(1)]?.parent === "P" && ix.links[ID(1)].hint === "hydrogen" && ix.links[GRAND]?.parent === ID(2) && ix.links[GRAND].hint === "inherit" && Array.isArray(ix.files[fileP].done.links));
+  check("L4: index keeps per-file links and the derived top-level map", ix.version === scan.INDEX_VERSION && ix.links[ID(1)]?.parent === "P" && ix.links[ID(1)].hint === "hydrogen" && ix.links[GRAND]?.parent === ID(2) && ix.links[GRAND].hint === "inherit" && Array.isArray(ix.files[fileP].done.links));
   const OLD_W = ["mode", "input_tokens", "cache_read_tokens", "output_tokens", "total_tokens", "non_cache_tokens", "turns", "incomplete", "oldest_at", "rolloff_at", "window_ms", "partial"];
   check(
     "TW4 at the scanner: no weights -> old window keys plus exactly the L5 keys",

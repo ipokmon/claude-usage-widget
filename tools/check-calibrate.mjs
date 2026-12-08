@@ -36,6 +36,7 @@ mkdirSync(ENV.CLAUDE_PROJECTS_DIR, { recursive: true });
 const fit = await import("../poller/gemini-fit-lib.mjs");
 const { readCalibration, weightsFor, windowTotals, WINDOW_7D_MS } = await import("../poller/gemini-stats-lib.mjs");
 const { MODEL_KEYS } = await import("../poller/gemini-links.mjs");
+const { INDEX_VERSION } = await import("../poller/gemini-stats.mjs");
 const cli = await import("./calibrate-gemini.mjs");
 const { fitLog, parseObservation, linearize, xOf, weightsOf, GRIDS, FITTABLE, DEFAULT_METER } = fit;
 const CLI = join(ROOT, "tools", "calibrate-gemini.mjs");
@@ -310,7 +311,7 @@ try {
     JSON.stringify(entry.breakdown?.by_model) === JSON.stringify({ carbon: { input: 1000, cache_read: 500, output: 100 } }) && entry.breakdown.turns === 1 && entry.breakdown.partial === false && entry.breakdown.unknown_share === 0,
     JSON.stringify(entry.breakdown)
   );
-  check("C3: config weights recorded, index version recorded", entry.config_weights?.model?.hydrogen === 0.4 && entry.index_version === 6, JSON.stringify(entry.config_weights));
+  check("C3: config weights recorded, index version recorded", entry.config_weights?.model?.hydrogen === 0.4 && entry.index_version === INDEX_VERSION, JSON.stringify(entry.config_weights));
   check("C3: no cookie, path, prompt text or conversation id in the line", !/SECRET|conv-secret-id|prompt text|cw-calibrate/.test(first), first);
   check("C2: log updates the index exactly as a tick would", existsSync(join(CACHE_DIR, "gemini-index.json")));
   const ex = runCli("log", "--window", "7d", "--exhausted", "--resets-in", "2d4h");
