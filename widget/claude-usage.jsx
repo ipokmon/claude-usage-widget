@@ -123,6 +123,7 @@ function claudeOffReason({ poller, noCache, source, fetchedAt, hasGemini, now })
   if (!hasGemini) return null;
   if (noCache) return "no_cache";
   if (source === "manual") return null;
+  if (source === "disabled") return "config_disabled";
   if (poller === "unloaded") return "poller_unloaded";
   if (poller === "loaded") return null;
   const fetched = Date.parse(fetchedAt ?? "");
@@ -131,6 +132,7 @@ function claudeOffReason({ poller, noCache, source, fetchedAt, hasGemini, now })
 }
 
 const CLAUDE_OFF_TEXT = {
+  config_disabled: "Claude tracking is off: disabled in config.json (claude.enabled = false). Showing Gemini only.",
   poller_unloaded: "Claude tracking is off: launchd has no com.claude-usage-poller loaded. Showing Gemini only.",
   no_cache: "Claude tracking is off: cache/usage.json does not exist. Showing Gemini only.",
   stale_off:

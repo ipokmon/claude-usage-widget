@@ -28,6 +28,7 @@ import {
   METRICS,
   LABELS,
   readConfig,
+  isClaudeDisabled,
   fetchUsage,
   applyFieldMap,
   readCache,
@@ -126,6 +127,23 @@ async function main() {
   }
 
   const cached = readCache();
+  if (isClaudeDisabled()) {
+    if (cached?.source !== "disabled") {
+      writeCache({
+        schema: 1,
+        source: "disabled",
+        fetched_at: cached?.fetched_at ?? null,
+        stale: false,
+        last_error: null,
+        last_error_at: null,
+        data: null,
+        poll: null,
+      });
+      log("Claude polling disabled in config.json (Gemini-only mode)");
+    }
+    return;
+  }
+
   const forced = process.argv.includes("--now");
   if (!forced && !shouldFetch(cached, Date.now())) return; // silent, no request
 

@@ -1,6 +1,11 @@
 {
   "_comment": "Copy to config.json and fill in. config.json is gitignored - NEVER commit it.",
 
+  "_claude_help": "Optional. Set claude.enabled to false to stop Claude.ai fetches and collapse the widget to Gemini-only while keeping the launchd poller running for Gemini and transcript scans.",
+  "claude": {
+    "enabled": true
+  },
+
   "sessionCookie": "sessionKey=sk-ant-sid01-REPLACE-ME",
 
   "_endpoint_help": "The undocumented internal URL claude.ai calls to render Plan usage limits. Capture it from DevTools > Network, then paste here. Use {orgId} as a placeholder and it will be substituted.",

@@ -222,6 +222,27 @@ check(
 check("the session metric gets no pace", r.cache.data.session.pace === undefined);
 check("stats ran against the empty projects dir", JSON.parse(readFileSync(join(dir, "stats.json"), "utf8")).scanned?.files === 0);
 
+// --- 9. claude.enabled = false ----------------------------------------------
+{
+  const cfg = JSON.parse(readFileSync(CONFIG, "utf8"));
+  cfg.claude = { enabled: false };
+  writeFileSync(CONFIG, JSON.stringify(cfg));
+  chmodSync(CONFIG, 0o600);
+}
+r = poll({ pct: 99, args: ["--now"] });
+check("claude.enabled=false makes no fetch", !r.fetched);
+check(
+  "claude.enabled=false writes source=disabled and stale=false",
+  r.cache?.source === "disabled" && r.cache?.stale === false && r.cache?.data === null,
+  JSON.stringify(r.cache)
+);
+const r2 = poll({ pct: 99, args: ["--now"] });
+check(
+  "claude.enabled=false is idempotent on subsequent ticks",
+  !r2.fetched && r2.cache?.source === "disabled" && !r2.out.includes("Claude polling disabled"),
+  r2.out
+);
+
 rmSync(dir, { recursive: true, force: true });
 
 console.log(failed ? `\n${failed} check(s) FAILED` : "\nall cadence rules hold");

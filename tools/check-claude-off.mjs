@@ -57,6 +57,8 @@ const cases = [
   ["poller unloaded, no cache", { poller: "unloaded", noCache: true, fetchedAt: undefined }, "no_cache"],
   ["manual entry with poller unloaded stays visible", { poller: "unloaded", source: "manual" }, null],
   ["manual entry with poller unknown and 25h old stays visible", { poller: "unknown", source: "manual", fetchedAt: hoursAgo(25) }, null],
+  ["config disabled (source: disabled) with loaded poller", { poller: "loaded", source: "disabled" }, "config_disabled"],
+  ["config disabled (source: disabled) with no Gemini stays visible", { poller: "loaded", source: "disabled", hasGemini: false }, null],
   ["cache missing, poller loaded", { noCache: true, fetchedAt: undefined }, "no_cache"],
   ["cache missing, poller unknown", { poller: "unknown", noCache: true, fetchedAt: undefined }, "no_cache"],
   ["poller loaded but failing for a week: stays visible (stale badge owns it)", { fetchedAt: hoursAgo(24 * 7) }, null],

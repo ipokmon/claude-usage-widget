@@ -226,6 +226,7 @@ Gemini has rows to show **and** any of:
 
 | Condition | Reason |
 |---|---|
+| `config.json` sets `"claude": { "enabled": false }` (`usage.json` `source: "disabled"`) | `config_disabled` |
 | launchd reports `com.claude-usage-poller` unloaded (`launchctl list`, status 113) | `poller_unloaded` |
 | `cache/usage.json` does not exist | `no_cache` |
 | launchctl state unreadable **and** `fetched_at` older than 24h | `stale_off` |
@@ -255,12 +256,12 @@ moved by hand when Claude goes off.
 
 **The poller also feeds Gemini.** `poll.mjs` runs the Claude transcript scan and
 the Gemini scan on every launchd tick, before it decides whether to fetch usage.
-Unloading it, which is what triggers Claude-off, stops those scans too, and the
-Gemini rows then dim after 10 minutes and stay dimmed. Leaving it loaded does
-not work either: with no usable cookie it keeps rewriting `usage.json` as a
-failed poll, so the widget shows the "No usage data yet" state, not Claude-off.
-Before Dec 27 the Gemini scan needs its own launchd job (or a poller flag that
-skips the Claude fetch and writes an explicit off marker); that is not built.
+Setting `"claude": { "enabled": false }` in `config/config.json` is the
+supported way to turn off Claude while keeping Gemini scans alive: `poll.mjs`
+skips the Claude fetch and writes `source: "disabled"` to `cache/usage.json`,
+so `com.claude-usage-poller` can stay loaded and keep refreshing `stats.json`.
+Unloading the launchd job stops those scans too, and the Gemini rows then dim
+after 10 minutes and stay dimmed.
 
 ### Calibrating Gemini
 

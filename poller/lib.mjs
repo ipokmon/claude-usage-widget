@@ -51,7 +51,7 @@ export function redact(text) {
     .replace(/[\w.+-]+@[\w-]+\.[\w.]+/g, "***EMAIL-REDACTED***");
 }
 
-export function readConfig() {
+export function readConfig({ requireClaude = true } = {}) {
   let raw;
   try {
     raw = readFileSync(CONFIG_PATH, "utf8");
@@ -66,11 +66,27 @@ export function readConfig() {
   } catch (e) {
     throw new Error(`config/config.json is not valid JSON: ${e.message}`);
   }
-  if (!cfg.sessionCookie || cfg.sessionCookie.includes("REPLACE-ME")) {
-    throw new Error("config/config.json has no real sessionCookie yet.");
+  if (requireClaude || cfg.claude?.enabled !== false) {
+    if (!cfg.sessionCookie || cfg.sessionCookie.includes("REPLACE-ME")) {
+      throw new Error("config/config.json has no real sessionCookie yet.");
+    }
   }
   warnIfWorldReadable();
   return cfg;
+}
+
+/**
+ * True only when CONFIG_PATH exists, parses, and explicitly sets
+ * `claude.enabled === false`. Any read/parse error returns false so the normal
+ * `shouldFetch` -> `readConfig()` -> `recordFailure()` path stays intact.
+ */
+export function isClaudeDisabled() {
+  try {
+    const cfg = JSON.parse(readFileSync(CONFIG_PATH, "utf8"));
+    return cfg?.claude?.enabled === false;
+  } catch {
+    return false;
+  }
 }
 
 /**
