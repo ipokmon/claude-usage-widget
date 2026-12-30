@@ -536,8 +536,8 @@ function geminiSplitText(gemini, key, est) {
   const field = geminiDisplayField(est);
   const d = gemini?.by_source?.desktop?.[key]?.[field];
   const c = gemini?.by_source?.cli?.[key]?.[field];
-  const fd = typeof d === "number" ? fmtTokens(d) : "—";
-  const fc = typeof c === "number" ? fmtTokens(c) : "—";
+  const fd = fmtTokens(d) ?? "—";
+  const fc = fmtTokens(c) ?? "—";
   return `Desk ${fd} · CLI ${fc}`;
 }
 
@@ -1436,6 +1436,7 @@ const CSS = `
   font-variant-numeric: tabular-nums;
   white-space: nowrap; overflow: hidden;
 }
+.cw-gem-split > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 /* Specificity 0,3,0 beats the shared 0,2,0 warn/crit rules only at "ok". */
 .cw-fill[data-provider="gemini"][data-level="ok"] { background: var(--gemini); }
 

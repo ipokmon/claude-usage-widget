@@ -1,7 +1,7 @@
 # STATUS: claude-usage-widget
 
 **State:** shipped (live), main with AGY CLI + desktop Gemini tracking (desktop/CLI split subline) and full Muse section (5h + 7d + 24h/Life/Extra; Claude off, card 392.5px, server-monitor top 397.5px; Übersicht restarted and verified live)
-**Last session:** 2026-12-30 | **Last QA:** PASS (2026-12-28, R1, 03de516)
+**Last session:** 2026-12-30 | **Last QA:** PASS WITH ISSUES (2026-12-30, R2, 55f0621; 4 LOW findings fixed in follow-up)
 
 ## Working (verified)
 - Live scrape, adaptive polling, two bars: 5-hour and weekly (all models). Verified via live poll + Übersicht mirror 2026-10-19.

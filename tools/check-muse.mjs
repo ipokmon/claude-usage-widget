@@ -224,8 +224,9 @@ check(src.includes("<MuseSection muse={muse} enabled={museEnabled} />"), "render
 check(!/<>|<\/>/.test(src), "no JSX fragments");
 check([...src].filter((c) => c === "`").length % 2 === 0, "backticks balanced");
 
-const css = topLevel("const CSS = `", "`;").replace(/\/\*[\s\S]*?\*\//g, "").replace(/\s+/g, " ");
-check(!css.includes("${"), "no ${ inside stylesheet");
+const rawCss = topLevel("const CSS = `", "`;");
+const css = rawCss.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\s+/g, " ");
+check(!rawCss.includes("${"), "no ${ inside raw stylesheet (including comments)");
 check(
   /\.cw-root\[data-theme="light"\] \{ --muse: (#[0-9A-Fa-f]{6}); \}/.test(css) &&
     /\.cw-root\[data-theme="dark"\] \{ --muse: (#[0-9A-Fa-f]{6}); \}/.test(css),

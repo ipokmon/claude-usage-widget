@@ -1040,9 +1040,14 @@ try {
       dual.by_source?.cli?.w5h?.turns === 4 &&
       dual.by_source.desktop.w5h.total_tokens + dual.by_source.cli.w5h.total_tokens === dual.w5h.total_tokens &&
       dual.by_source.desktop.w5h.non_cache_tokens + dual.by_source.cli.w5h.non_cache_tokens === dual.w5h.non_cache_tokens &&
-      dual.by_source.desktop.w7d.total_tokens + dual.by_source.cli.w7d.total_tokens === dual.w7d.total_tokens,
+      dual.by_source.desktop.w7d.total_tokens + dual.by_source.cli.w7d.total_tokens === dual.w7d.total_tokens &&
+      Math.abs((dual.by_source.desktop.w5h.weighted_tokens + dual.by_source.cli.w5h.weighted_tokens) - dual.w5h.weighted_tokens) <= 1 &&
+      Math.abs((dual.by_source.desktop.w7d.weighted_tokens + dual.by_source.cli.w7d.weighted_tokens) - dual.w7d.weighted_tokens) <= 1,
     JSON.stringify(dual.by_source),
   );
+  check("test isolation: CLI_BRAIN_DIR is null when CLAUDE_USAGE_GEMINI_BRAIN is set without CLAUDE_USAGE_GEMINI_CLI_BRAIN", scan.CLI_BRAIN_DIR === null);
+  const idleSlice = lib.windowSliceTotals([[NOW - 60_000, 100, 0, 10, "neon"]], { mode: "anchored", window_start: null, window_ms: WINDOW_5H_MS }, NOW, dual.w5h.weights);
+  check("windowSliceTotals: idle anchored window returns zeros (weighted_tokens: 0)", idleSlice?.turns === 0 && idleSlice?.weighted_tokens === 0, JSON.stringify(idleSlice));
   check(
     "dual store: CLI record with no model maps honestly to unknown and sets unknown_share = 550/21250",
     dual.w5h.by_model.unknown?.turns === 1 && dual.w5h.by_model.neon?.turns === 3 && dual.w5h.by_model.hydrogen?.turns === 1 && dual.w5h.unknown_share === 550 / 21250,
