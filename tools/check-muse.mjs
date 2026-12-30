@@ -199,7 +199,13 @@ const museBlock = src.slice(src.indexOf("function MuseSection"), src.indexOf("fu
 check(museBlock.includes("if (!enabled || !muse) return null;"), "MuseSection hides when disabled or missing");
 check(!museBlock.includes(">est<") && !museBlock.includes("cw-gem-chip"), "MuseSection has no EST chip (real subscription allowance)");
 check(museBlock.includes('data-provider="muse"'), "Muse bar sets data-provider=muse");
-check(museBlock.includes("Muse 5h") && museBlock.includes("Muse 7d"), "MuseSection renders 5h and 7d rows");
+check(!museBlock.includes("Muse 5h") && museBlock.includes("Muse 7d"), "MuseSection renders Muse 7d only (no Muse 5h row)");
+check(
+  museBlock.includes("cw-muse-chip") &&
+    museBlock.includes("synced ") &&
+    museBlock.includes('data-stale={stale ? "true" : undefined}'),
+  "MuseSection keeps STALE chip, sync-age text, and dimming on the 7d row/section",
+);
 check(src.includes("<MuseSection muse={muse} enabled={museEnabled} />"), "render mounts MuseSection");
 check(!/<>|<\/>/.test(src), "no JSX fragments");
 check([...src].filter((c) => c === "`").length % 2 === 0, "backticks balanced");
@@ -226,13 +232,12 @@ const px = (re, what) => {
   return Number(m[1]);
 };
 const stackGap = px(/\.cw-metrics \{[^}]*?gap: ([0-9.]+)px/, ".cw-metrics gap");
-const museGap = px(/\.cw-muse \{[^}]*?gap: ([0-9.]+)px/, ".cw-muse gap");
 const museTopH = px(/\.cw-muse-top \{[^}]*?height: ([0-9.]+)px/, ".cw-muse-top height");
 const trackMt = px(/\.cw-muse-row \.cw-track \{ margin-top: ([0-9.]+)px/, ".cw-muse-row .cw-track margin-top");
 const trackH = px(/\.cw-track \{ height: ([0-9.]+)px/, ".cw-track height");
-const museSectionPx = stackGap + museTopH + museGap + (museTopH + trackMt + trackH);
-check(museSectionPx === 57, `Muse section adds exactly 57px (got ${museSectionPx}px)`);
-check(301.5 + museSectionPx === 358.5, "Claude-off anchored card + Muse = 358.5px (server-monitor top: 363.5px)");
+const museSectionPx = stackGap + (museTopH + trackMt + trackH);
+check(museSectionPx === 33, `Muse section adds exactly 33px (got ${museSectionPx}px)`);
+check(301.5 + museSectionPx === 334.5, "Claude-off anchored card + Muse 7d = 334.5px (server-monitor top: 339.5px)");
 
 if (failures) {
   console.error(`\n${failures} check(s) failed`);

@@ -607,36 +607,21 @@ function museStale(muse, now = Date.now()) {
   return !Number.isFinite(age) || age > MUSE_STALE_MINUTES;
 }
 
-function museRowTitle(muse, kind, stale) {
+function museRowTitle(muse, stale) {
   const n = (x) => (typeof x === "number" ? x.toLocaleString("en-US") : "—");
-  const lines = [];
-  if (kind === "w5h") {
-    const w = muse.w5h;
+  const w = muse.w7d;
+  const basis = muse.weekly.basis ? ` (${muse.weekly.basis})` : "";
+  const resetWhen = fmtWhen(muse.weekly.resets_at);
+  const lines = [
+    `Muse weekly allowance: ${muse.weekly.pct}%${basis}${resetWhen ? `, resets ${resetWhen}` : ""}.`,
+    w
+      ? `Last 7 days: ${n(w.total_tokens)} total tokens (input ${n(w.input_tokens)} + output ${n(w.output_tokens)}).`
+      : "Last 7 days: token count unavailable.",
+  ];
+  if (muse.additional_tokens && muse.additional_tokens.left !== null) {
     lines.push(
-      w
-        ? `Muse, last 5 hours: ${n(w.total_tokens)} total tokens (input ${n(w.input_tokens)} + output ${n(w.output_tokens)}).`
-        : "Muse, last 5 hours: token count unavailable.",
+      `Additional tokens: ${muse.additional_tokens.pct_used ?? "—"}% used, ${n(muse.additional_tokens.left)} left.`,
     );
-    if (muse.w24h) lines.push(`Last 24 hours: ${n(muse.w24h.total_tokens)} total tokens.`);
-    if (muse.lifetime) lines.push(`Lifetime: ${n(muse.lifetime.total_tokens)} total tokens.`);
-    lines.push("No 5h quota bar for Muse; weekly is the subscription allowance.");
-  } else {
-    const w = muse.w7d;
-    const basis = muse.weekly.basis ? ` (${muse.weekly.basis})` : "";
-    const resetWhen = fmtWhen(muse.weekly.resets_at);
-    lines.push(
-      `Muse weekly allowance: ${muse.weekly.pct}%${basis}${resetWhen ? `, resets ${resetWhen}` : ""}.`,
-    );
-    lines.push(
-      w
-        ? `Last 7 days: ${n(w.total_tokens)} total tokens (input ${n(w.input_tokens)} + output ${n(w.output_tokens)}).`
-        : "Last 7 days: token count unavailable.",
-    );
-    if (muse.additional_tokens && muse.additional_tokens.left !== null) {
-      lines.push(
-        `Additional tokens: ${muse.additional_tokens.pct_used ?? "—"}% used, ${n(muse.additional_tokens.left)} left.`,
-      );
-    }
   }
   lines.push(`Synced ${fmtAgo(muse.computed_at)}${muse.source ? ` from ${muse.source}` : ""}.`);
   if (stale) lines.push("Stale: last Muse sync is older than 2 hours.");
@@ -647,24 +632,17 @@ function MuseSection({ muse, enabled }) {
   if (!enabled || !muse) return null;
   const stale = museStale(muse);
   const reset = fmtReset(muse.weekly.resets_at);
-  const tok5h = muse.w5h ? fmtTokens(muse.w5h.total_tokens) : null;
   const tok7d = muse.w7d ? fmtTokens(muse.w7d.total_tokens) : null;
   const pct = muse.weekly.pct;
-  const synced = `synced ${fmtAgo(muse.computed_at)}`;
+  const ago = fmtAgo(muse.computed_at);
+  const meta = (stale ? [ago, reset] : [reset, `synced ${ago}`]).filter(Boolean).join(" · ");
   return (
     <div className="cw-muse" data-stale={stale ? "true" : undefined}>
-      <div className="cw-muse-row" title={museRowTitle(muse, "w5h", stale)}>
-        <div className="cw-muse-top">
-          <span className="cw-muse-label">Muse 5h</span>
-          {stale && <span className="cw-muse-chip">stale</span>}
-          <span className="cw-metric-reset">{synced}</span>
-          <ValueGroup tok={tok5h} pct={null} />
-        </div>
-      </div>
-      <div className="cw-muse-row" title={museRowTitle(muse, "w7d", stale)}>
+      <div className="cw-muse-row" title={museRowTitle(muse, stale)}>
         <div className="cw-muse-top">
           <span className="cw-muse-label">Muse 7d</span>
-          {reset && <span className="cw-metric-reset">{reset}</span>}
+          {stale && <span className="cw-muse-chip">stale</span>}
+          {meta && <span className="cw-metric-reset">{meta}</span>}
           <ValueGroup tok={tok7d} pct={pct} />
         </div>
         <div className="cw-track">
@@ -1372,19 +1350,26 @@ const CSS = `
 /* Muse section: externally synced agent usage (cache/muse-usage.json).
    Teal fill distinct from Claude coral and Gemini blue; warn/crit stay shared.
    Height is fixed by construction when visible: 9px .cw-metrics stack gap +
-   15px 5h token row + 9px inner gap + 24px 7d bar row (15 top + 4 track margin
-   + 5 track) = 57px (0px when hidden). With Claude off and Gemini anchored
-   (301.5px), card ends at 358.5px (server-monitor top: 363.5px). */
+   24px 7d bar row (15 top + 4 track margin + 5 track) = 33px (0px when
+   hidden). With Claude off and Gemini anchored (301.5px), card ends at
+   334.5px (server-monitor top: 339.5px). */
 .cw-root[data-theme="light"] { --muse: #34B89A; }
 .cw-root[data-theme="dark"]  { --muse: #44CBA9; }
 .cw-muse {
-  display: flex; flex-direction: column; gap: 9px;
+  display: flex; flex-direction: column;
   margin: 0;
 }
 .cw-muse[data-stale="true"] { opacity: 0.5; }
 .cw-muse-top {
   display: flex; align-items: center; gap: 6px;
   height: 15px; line-height: 15px; overflow: hidden;
+}
+.cw-muse-label, .cw-muse-chip, .cw-muse-top .cw-val { flex-shrink: 0; }
+.cw-muse-top .cw-metric-reset {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .cw-muse-row .cw-track { margin-top: 4px; }
 .cw-muse-label { font-size: 12.5px; font-weight: 500; letter-spacing: -0.01em; }
