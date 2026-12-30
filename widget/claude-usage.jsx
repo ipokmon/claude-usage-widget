@@ -565,8 +565,10 @@ function GeminiSplit({ gemini }) {
 
 // ---------------------------------------------------------------------------
 // Muse section. Reads cache/muse-usage.json written externally by Muse
-// (Goymuse) during active chats (no poller, no network). Weekly % is the real
-// subscription allowance (no EST chip); there is no 5h quota bar.
+// (Goymuse) during active chats (no poller, no network). Rule (Ivan 2026-12-30):
+// display ONLY the weekly limit in all instances (single 7d bar row; no 5h row,
+// no 24h/lifetime/additional meta subline). Weekly % is the real subscription
+// allowance (no EST chip); feed schema fields (w5h/w24h/lifetime) stay parsed.
 // ---------------------------------------------------------------------------
 
 /** Muse updates piggyback on active chats; older than 2h counts as stale. */
@@ -652,77 +654,37 @@ function museStale(muse, now = Date.now()) {
   return !Number.isFinite(age) || age > MUSE_STALE_MINUTES;
 }
 
-function museRowTitle(muse, kind, stale) {
+function museRowTitle(muse, stale) {
   const n = (x) => (typeof x === "number" ? x.toLocaleString("en-US") : "—");
-  const lines = [];
-  if (kind === "w5h") {
-    const w = muse.w5h;
-    lines.push(
-      w
-        ? `Muse, last 5 hours: ${n(w.total_tokens)} total tokens (input ${n(w.input_tokens)} + output ${n(w.output_tokens)}).`
-        : "Muse, last 5 hours: token count unavailable.",
-    );
-    if (muse.w24h) lines.push(`Last 24 hours: ${n(muse.w24h.total_tokens)} total tokens.`);
-    if (muse.lifetime) lines.push(`Lifetime: ${n(muse.lifetime.total_tokens)} total tokens.`);
-    lines.push("No 5h quota bar for Muse; weekly is the subscription allowance.");
-  } else {
-    const w = muse.w7d;
-    const basis = muse.weekly.basis ? ` (${muse.weekly.basis})` : "";
-    const resetWhen = fmtWhen(muse.weekly.resets_at);
-    lines.push(
-      `Muse weekly allowance: ${muse.weekly.pct}%${basis}${resetWhen ? `, resets ${resetWhen}` : ""}.`,
-    );
-    lines.push(
-      w
-        ? `Last 7 days: ${n(w.total_tokens)} total tokens (input ${n(w.input_tokens)} + output ${n(w.output_tokens)}).`
-        : "Last 7 days: token count unavailable.",
-    );
-    if (muse.w24h) lines.push(`Last 24 hours: ${n(muse.w24h.total_tokens)} total tokens.`);
-    if (muse.lifetime) lines.push(`Lifetime: ${n(muse.lifetime.total_tokens)} total tokens.`);
-    if (muse.additional_tokens && (muse.additional_tokens.left !== null || muse.additional_tokens.pct_used !== null)) {
-      lines.push(
-        `Additional tokens: ${muse.additional_tokens.pct_used ?? "—"}% used, ${n(muse.additional_tokens.left)} left.`,
-      );
-    }
-  }
+  const w = muse.w7d;
+  const basis = muse.weekly.basis ? ` (${muse.weekly.basis})` : "";
+  const resetWhen = fmtWhen(muse.weekly.resets_at);
+  const lines = [
+    `Muse weekly allowance: ${muse.weekly.pct}%${basis}${resetWhen ? `, resets ${resetWhen}` : ""}.`,
+    w
+      ? `Last 7 days: ${n(w.total_tokens)} total tokens (input ${n(w.input_tokens)} + output ${n(w.output_tokens)}).`
+      : "Last 7 days: token count unavailable.",
+  ];
   lines.push(`Synced ${fmtAgo(muse.computed_at)}${muse.source ? ` from ${muse.source}` : ""}.`);
   if (stale) lines.push("Stale: last Muse sync is older than 2 hours.");
   return lines.join("\n");
-}
-
-function museMetaText(muse) {
-  const t24 = muse.w24h ? fmtTokens(muse.w24h.total_tokens) : "—";
-  const tLife = muse.lifetime ? fmtTokens(muse.lifetime.total_tokens) : "—";
-  const add = muse.additional_tokens;
-  const addStr =
-    add && (add.left !== null || add.pct_used !== null)
-      ? `Extra ${add.pct_used !== null ? `${Math.round(add.pct_used)}%` : "—"}${add.left !== null ? ` (${fmtTokens(add.left)})` : ""}`
-      : "Extra —";
-  return `24h ${t24} · Life ${tLife} · ${addStr}`;
 }
 
 function MuseSection({ muse, enabled }) {
   if (!enabled || !muse) return null;
   const stale = museStale(muse);
   const reset = fmtReset(muse.weekly.resets_at);
-  const tok5h = muse.w5h ? fmtTokens(muse.w5h.total_tokens) : null;
   const tok7d = muse.w7d ? fmtTokens(muse.w7d.total_tokens) : null;
   const pct = muse.weekly.pct;
-  const synced = `synced ${fmtAgo(muse.computed_at)}`;
+  const ago = fmtAgo(muse.computed_at);
+  const meta = (stale ? [ago, reset] : [reset, `synced ${ago}`]).filter(Boolean).join(" · ");
   return (
     <div className="cw-muse" data-stale={stale ? "true" : undefined}>
-      <div className="cw-muse-row" title={museRowTitle(muse, "w5h", stale)}>
-        <div className="cw-muse-top">
-          <span className="cw-muse-label">Muse 5h</span>
-          {stale && <span className="cw-muse-chip">stale</span>}
-          <span className="cw-metric-reset">{synced}</span>
-          <ValueGroup tok={tok5h} pct={null} />
-        </div>
-      </div>
-      <div className="cw-muse-row" title={museRowTitle(muse, "w7d", stale)}>
+      <div className="cw-muse-row" title={museRowTitle(muse, stale)}>
         <div className="cw-muse-top">
           <span className="cw-muse-label">Muse 7d</span>
-          {reset && <span className="cw-metric-reset">{reset}</span>}
+          {stale && <span className="cw-muse-chip">stale</span>}
+          {meta && <span className="cw-metric-reset">{meta}</span>}
           <ValueGroup tok={tok7d} pct={pct} />
         </div>
         <div className="cw-track">
@@ -733,7 +695,6 @@ function MuseSection({ muse, enabled }) {
             style={{ width: `${Math.max(0, Math.min(100, pct))}%` }}
           />
         </div>
-        <div className="cw-muse-meta">{museMetaText(muse)}</div>
       </div>
     </div>
   );
@@ -1441,16 +1402,17 @@ const CSS = `
 .cw-fill[data-provider="gemini"][data-level="ok"] { background: var(--gemini); }
 
 /* Muse section: externally synced agent usage (cache/muse-usage.json).
+   Rule (Ivan 2026-12-30): weekly limit ONLY in all instances (single 7d
+   bar row; no 5h row, no 24h/lifetime/additional meta subline).
    Teal fill distinct from Claude coral and Gemini blue; warn/crit stay shared.
    Height is fixed by construction when visible: 9px .cw-metrics stack gap +
-   15px 5h token row + 9px inner gap + 41px 7d bar row (15 top + 4 track margin
-   + 5 track + 4 meta margin + 13 meta line) = 74px (0px when hidden). With
-   Claude off, Gemini anchored + CLI split (318.5px), card ends at 392.5px
-   (server-monitor top: 397.5px). */
+   24px 7d bar row (15 top + 4 track margin + 5 track) = 33px (0px when
+   hidden). With Claude off, Gemini anchored + CLI split (318.5px), card
+   ends at 351.5px (server-monitor top: 356.5px). */
 .cw-root[data-theme="light"] { --muse: #34B89A; }
 .cw-root[data-theme="dark"]  { --muse: #44CBA9; }
 .cw-muse {
-  display: flex; flex-direction: column; gap: 9px;
+  display: flex; flex-direction: column;
   margin: 0;
 }
 .cw-muse[data-stale="true"] { opacity: 0.5; }
@@ -1466,13 +1428,6 @@ const CSS = `
   text-overflow: ellipsis;
 }
 .cw-muse-row .cw-track { margin-top: 4px; }
-.cw-muse-meta {
-  margin-top: 4px;
-  height: 13px; line-height: 13px;
-  font-size: 10px; color: var(--text-2);
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-}
 .cw-muse-label { font-size: 12.5px; font-weight: 500; letter-spacing: -0.01em; }
 .cw-muse-chip {
   font-size: 8.5px; font-weight: 600; letter-spacing: 0.05em; line-height: 11px;
