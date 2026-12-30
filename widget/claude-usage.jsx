@@ -38,17 +38,24 @@ const PROJECT = "/Users/ivanwu/claude/agents/claude-usage-widget";
 // 2026-10-20 audit measured the always-on animations at ~10% CPU.
 const STATS_SEPARATOR = "@@CW_STATS@@";
 const POWER_SEPARATOR = "@@CW_POWER@@";
-// Whether launchd has the Claude poller loaded. Last, so the older segments keep
-// their positions. Only launchctl's "no such service" status (113) counts as
-// unloaded; any other failure prints "unknown" and never hides the Claude rows.
+// Whether launchd has the Claude poller loaded. Only launchctl's "no such
+// service" status (113) counts as unloaded; any other failure prints "unknown"
+// and never hides the Claude rows.
 const POLLER_SEPARATOR = "@@CW_POLLER@@";
 const POLLER_LABEL = "com.claude-usage-poller";
+// Muse toggle from config.json (boolean only; never emit config.json or its
+// sessionCookie) and Muse's externally written cache/muse-usage.json.
+const MUSE_CFG_SEPARATOR = "@@CW_MUSE_CFG@@";
+const MUSE_SEPARATOR = "@@CW_MUSE@@";
 export const command =
   `cat "${PROJECT}/cache/usage.json" 2>/dev/null || echo '{"__nocache":true}'; ` +
   `echo; echo '${STATS_SEPARATOR}'; cat "${PROJECT}/cache/stats.json" 2>/dev/null || echo null; ` +
   `echo; echo '${POWER_SEPARATOR}'; pmset -g batt 2>/dev/null | head -n 1; ` +
   `echo '${POLLER_SEPARATOR}'; launchctl list ${POLLER_LABEL} >/dev/null 2>&1; ` +
-  `case $? in 0) echo loaded;; 113) echo unloaded;; *) echo unknown;; esac`;
+  `case $? in 0) echo loaded;; 113) echo unloaded;; *) echo unknown;; esac; ` +
+  `echo '${MUSE_CFG_SEPARATOR}'; ` +
+  `/usr/bin/jq -r 'if (type == "object") and (.muse | type) == "object" and .muse.enabled == false then "false" else "true" end' "${PROJECT}/config/config.json" 2>/dev/null || echo true; ` +
+  `echo; echo '${MUSE_SEPARATOR}'; cat "${PROJECT}/cache/muse-usage.json" 2>/dev/null || echo null`;
 
 // The render tick, not the fetch tick. This only re-reads a ~1KB local file,
 // so the cost is nil, and halving it halves the tail latency between the poller
@@ -511,6 +518,168 @@ function GeminiSection({ gemini }) {
   );
 }
 
+// ---------------------------------------------------------------------------
+// Muse section. Reads cache/muse-usage.json written externally by Muse
+// (Goymuse) during active chats (no poller, no network). Weekly % is the real
+// subscription allowance (no EST chip); there is no 5h quota bar.
+// ---------------------------------------------------------------------------
+
+/** Muse updates piggyback on active chats; older than 2h counts as stale. */
+const MUSE_STALE_MINUTES = 120;
+
+/** True unless config.json explicitly sets muse.enabled = false. */
+function museEnabledFor(text) {
+  return (text || "").trim() !== "false";
+}
+
+function museWindow(w) {
+  if (!w || typeof w !== "object" || Array.isArray(w)) return null;
+  const tok = (k) => (typeof w[k] === "number" && Number.isFinite(w[k]) && w[k] >= 0 ? w[k] : null);
+  const total = tok("total_tokens");
+  if (total === null) return null;
+  return {
+    input_tokens: tok("input_tokens"),
+    output_tokens: tok("output_tokens"),
+    total_tokens: total,
+  };
+}
+
+/**
+ * Parse and validate cache/muse-usage.json (schema 1). Returns null when the
+ * file is missing, unreadable, or fails shape validation so the Muse section
+ * hides gracefully without ever breaking the card.
+ */
+function parseMuseUsage(raw) {
+  const text = (raw || "").trim();
+  if (!text || text === "null") return null;
+  let obj;
+  try {
+    obj = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return null;
+  if (obj.schema !== 1) return null;
+  if (typeof obj.computed_at !== "string" || !Number.isFinite(Date.parse(obj.computed_at))) return null;
+  const weekly = obj.weekly;
+  if (!weekly || typeof weekly !== "object" || Array.isArray(weekly)) return null;
+  if (typeof weekly.pct !== "number" || !Number.isFinite(weekly.pct) || weekly.pct < 0) return null;
+  const resetsAt = typeof weekly.resets_at === "string" ? weekly.resets_at : null;
+  const basis = typeof weekly.basis === "string" ? weekly.basis : null;
+  const add = obj.additional_tokens;
+  const additionalTokens =
+    add && typeof add === "object" && !Array.isArray(add)
+      ? {
+          pct_used:
+            typeof add.pct_used === "number" && Number.isFinite(add.pct_used) && add.pct_used >= 0
+              ? add.pct_used
+              : null,
+          left:
+            typeof add.left === "number" && Number.isFinite(add.left) && add.left >= 0
+              ? add.left
+              : null,
+        }
+      : null;
+  return {
+    schema: 1,
+    computed_at: obj.computed_at,
+    source: typeof obj.source === "string" ? obj.source : null,
+    weekly: {
+      pct: Math.round(weekly.pct),
+      basis,
+      resets_at: resetsAt,
+    },
+    additional_tokens: additionalTokens,
+    w5h: museWindow(obj.w5h),
+    w24h: museWindow(obj.w24h),
+    w7d: museWindow(obj.w7d),
+    lifetime: museWindow(obj.lifetime),
+  };
+}
+
+function museAgeMinutes(muse, now = Date.now()) {
+  return (now - Date.parse(muse?.computed_at ?? "")) / 60000;
+}
+
+/** Stale when strictly older than 2h (120 min), or timestamp is invalid. */
+function museStale(muse, now = Date.now()) {
+  const age = museAgeMinutes(muse, now);
+  return !Number.isFinite(age) || age > MUSE_STALE_MINUTES;
+}
+
+function museRowTitle(muse, kind, stale) {
+  const n = (x) => (typeof x === "number" ? x.toLocaleString("en-US") : "—");
+  const lines = [];
+  if (kind === "w5h") {
+    const w = muse.w5h;
+    lines.push(
+      w
+        ? `Muse, last 5 hours: ${n(w.total_tokens)} total tokens (input ${n(w.input_tokens)} + output ${n(w.output_tokens)}).`
+        : "Muse, last 5 hours: token count unavailable.",
+    );
+    if (muse.w24h) lines.push(`Last 24 hours: ${n(muse.w24h.total_tokens)} total tokens.`);
+    if (muse.lifetime) lines.push(`Lifetime: ${n(muse.lifetime.total_tokens)} total tokens.`);
+    lines.push("No 5h quota bar for Muse; weekly is the subscription allowance.");
+  } else {
+    const w = muse.w7d;
+    const basis = muse.weekly.basis ? ` (${muse.weekly.basis})` : "";
+    const resetWhen = fmtWhen(muse.weekly.resets_at);
+    lines.push(
+      `Muse weekly allowance: ${muse.weekly.pct}%${basis}${resetWhen ? `, resets ${resetWhen}` : ""}.`,
+    );
+    lines.push(
+      w
+        ? `Last 7 days: ${n(w.total_tokens)} total tokens (input ${n(w.input_tokens)} + output ${n(w.output_tokens)}).`
+        : "Last 7 days: token count unavailable.",
+    );
+    if (muse.additional_tokens && muse.additional_tokens.left !== null) {
+      lines.push(
+        `Additional tokens: ${muse.additional_tokens.pct_used ?? "—"}% used, ${n(muse.additional_tokens.left)} left.`,
+      );
+    }
+  }
+  lines.push(`Synced ${fmtAgo(muse.computed_at)}${muse.source ? ` from ${muse.source}` : ""}.`);
+  if (stale) lines.push("Stale: last Muse sync is older than 2 hours.");
+  return lines.join("\n");
+}
+
+function MuseSection({ muse, enabled }) {
+  if (!enabled || !muse) return null;
+  const stale = museStale(muse);
+  const reset = fmtReset(muse.weekly.resets_at);
+  const tok5h = muse.w5h ? fmtTokens(muse.w5h.total_tokens) : null;
+  const tok7d = muse.w7d ? fmtTokens(muse.w7d.total_tokens) : null;
+  const pct = muse.weekly.pct;
+  const synced = `synced ${fmtAgo(muse.computed_at)}`;
+  return (
+    <div className="cw-muse" data-stale={stale ? "true" : undefined}>
+      <div className="cw-muse-row" title={museRowTitle(muse, "w5h", stale)}>
+        <div className="cw-muse-top">
+          <span className="cw-muse-label">Muse 5h</span>
+          {stale && <span className="cw-muse-chip">stale</span>}
+          <span className="cw-metric-reset">{synced}</span>
+          <ValueGroup tok={tok5h} pct={null} />
+        </div>
+      </div>
+      <div className="cw-muse-row" title={museRowTitle(muse, "w7d", stale)}>
+        <div className="cw-muse-top">
+          <span className="cw-muse-label">Muse 7d</span>
+          {reset && <span className="cw-metric-reset">{reset}</span>}
+          <ValueGroup tok={tok7d} pct={pct} />
+        </div>
+        <div className="cw-track">
+          <div
+            className="cw-fill"
+            data-provider="muse"
+            data-level={levelFor(pct)}
+            style={{ width: `${Math.max(0, Math.min(100, pct))}%` }}
+          />
+        </div>
+      </div>
+    </div>
+  );
+}
+
 /** Bar colour ramps within the brand family as usage climbs. */
 function levelFor(pct) {
   if (pct >= 90) return "crit";
@@ -784,8 +953,13 @@ export const render = ({ output }) => {
   let parseError = false;
   const [usageRaw = "", rest = ""] = (output || "").split(STATS_SEPARATOR);
   const [statsRaw = "", powerAndPoller = ""] = rest.split(POWER_SEPARATOR);
-  const [powerRaw = "", pollerRaw = ""] = powerAndPoller.split(POLLER_SEPARATOR);
+  const [powerRaw = "", pollerAndMuse = ""] = powerAndPoller.split(POLLER_SEPARATOR);
+  const [pollerRaw = "", museAndCfg = ""] = pollerAndMuse.split(MUSE_CFG_SEPARATOR);
+  const [museCfgRaw = "", museRaw = ""] = museAndCfg.split(MUSE_SEPARATOR);
   const power = powerSourceFor(powerRaw);
+  const museEnabled = museEnabledFor(museCfgRaw);
+  const muse = museEnabled ? parseMuseUsage(museRaw) : null;
+  const showMuse = Boolean(muse);
   const raw = usageRaw.trim();
   if (raw) {
     try {
@@ -925,6 +1099,7 @@ export const render = ({ output }) => {
             })}
 
           <GeminiSection gemini={stats?.gemini} />
+          <MuseSection muse={muse} enabled={museEnabled} />
         </div>
 
         {/* trivia strip under all four bars, right above the room */}
@@ -948,7 +1123,9 @@ export const render = ({ output }) => {
             {showClaude
               ? `${cache?.source === "manual" ? "manual" : "synced"} · ${fmtAgo(cache?.fetched_at)}`
               : claudeOff
-                ? "Gemini only"
+                ? showMuse
+                  ? "Gemini + Muse"
+                  : "Gemini only"
                 : "—"}
           </span>
         </footer>
@@ -1191,6 +1368,35 @@ const CSS = `
 }
 /* Specificity 0,3,0 beats the shared 0,2,0 warn/crit rules only at "ok". */
 .cw-fill[data-provider="gemini"][data-level="ok"] { background: var(--gemini); }
+
+/* Muse section: externally synced agent usage (cache/muse-usage.json).
+   Teal fill distinct from Claude coral and Gemini blue; warn/crit stay shared.
+   Height is fixed by construction when visible: 9px .cw-metrics stack gap +
+   15px 5h token row + 9px inner gap + 24px 7d bar row (15 top + 4 track margin
+   + 5 track) = 57px (0px when hidden). With Claude off and Gemini anchored
+   (301.5px), card ends at 358.5px (server-monitor top: 363.5px). */
+.cw-root[data-theme="light"] { --muse: #34B89A; }
+.cw-root[data-theme="dark"]  { --muse: #44CBA9; }
+.cw-muse {
+  display: flex; flex-direction: column; gap: 9px;
+  margin: 0;
+}
+.cw-muse[data-stale="true"] { opacity: 0.5; }
+.cw-muse-top {
+  display: flex; align-items: center; gap: 6px;
+  height: 15px; line-height: 15px; overflow: hidden;
+}
+.cw-muse-row .cw-track { margin-top: 4px; }
+.cw-muse-label { font-size: 12.5px; font-weight: 500; letter-spacing: -0.01em; }
+.cw-muse-chip {
+  font-size: 8.5px; font-weight: 600; letter-spacing: 0.05em; line-height: 11px;
+  text-transform: uppercase;
+  color: #E8A33D;
+  border: 1px solid #E8A33D;
+  border-radius: 3px; padding: 0 3px;
+  opacity: 0.9;
+}
+.cw-fill[data-provider="muse"][data-level="ok"] { background: var(--muse); }
 
 .cw-empty { font-size: 12px; color: var(--text-2); line-height: 1.5; padding: 6px 0 2px; }
 .cw-empty-hint { display: block; font-size: 11px; opacity: 0.85; }

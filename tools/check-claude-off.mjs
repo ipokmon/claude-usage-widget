@@ -75,8 +75,15 @@ for (const [name, over, want] of cases) {
   check(got === want, `${name}: ${JSON.stringify(got)}`);
 }
 
-// ---- command: poller segment is last and well-formed -----------------------
-const consts = ["const STATS_SEPARATOR", "const POWER_SEPARATOR", "const POLLER_SEPARATOR", "const POLLER_LABEL"]
+// ---- command: poller segment is well-formed --------------------------------
+const consts = [
+  "const STATS_SEPARATOR",
+  "const POWER_SEPARATOR",
+  "const POLLER_SEPARATOR",
+  "const POLLER_LABEL",
+  "const MUSE_CFG_SEPARATOR",
+  "const MUSE_SEPARATOR",
+]
   .map((s) => topLevel(s, ";\n"))
   .join("\n");
 const commandDecl = topLevel("export const command =", ";\n").replace("export const command =", "const command =");
@@ -85,6 +92,7 @@ const buildCommand = (label) =>
     `const PROJECT = ${JSON.stringify(ROOT)};\n${consts.replace(/const POLLER_LABEL = "[^"]*"/, `const POLLER_LABEL = ${JSON.stringify(label)}`)}\n${commandDecl}\nreturn command;`,
   )();
 const POLLER_SEPARATOR = new Function(`${consts}; return POLLER_SEPARATOR;`)();
+const MUSE_CFG_SEPARATOR = new Function(`${consts}; return MUSE_CFG_SEPARATOR;`)();
 const POLLER_LABEL = new Function(`${consts}; return POLLER_LABEL;`)();
 check(POLLER_LABEL === "com.claude-usage-poller", "poller label matches the launchd plist label");
 check(
@@ -93,7 +101,7 @@ check(
 );
 
 const run = (cmd) => spawnSync("/bin/sh", ["-c", cmd], { encoding: "utf8" });
-const pollerWord = (out) => (out.split(POLLER_SEPARATOR)[1] ?? "").trim();
+const pollerWord = (out) => ((out.split(POLLER_SEPARATOR)[1] ?? "").split(MUSE_CFG_SEPARATOR)[0] ?? "").trim();
 
 const live = run(buildCommand(POLLER_LABEL));
 check(live.status === 0, `command exits 0 (got ${live.status}: ${live.stderr.trim()})`);

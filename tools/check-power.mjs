@@ -43,7 +43,14 @@ for (const [input, want] of cases) {
 }
 
 // ---- AC1: command emits a power segment, and render splits it off ----------
-const consts = ["const STATS_SEPARATOR", "const POWER_SEPARATOR", "const POLLER_SEPARATOR", "const POLLER_LABEL"]
+const consts = [
+  "const STATS_SEPARATOR",
+  "const POWER_SEPARATOR",
+  "const POLLER_SEPARATOR",
+  "const POLLER_LABEL",
+  "const MUSE_CFG_SEPARATOR",
+  "const MUSE_SEPARATOR",
+]
   .map((s) => topLevel(s, ";\n"))
   .join("\n");
 // `return` would hit ASI before the expression's first line break, so rebind it.
@@ -62,7 +69,7 @@ const [powerRaw = ""] = powerAndPoller.split(POLLER_SEPARATOR);
 check(
   src.includes('const [usageRaw = "", rest = ""] = (output || "").split(STATS_SEPARATOR);') &&
     src.includes('const [statsRaw = "", powerAndPoller = ""] = rest.split(POWER_SEPARATOR);') &&
-    src.includes('const [powerRaw = "", pollerRaw = ""] = powerAndPoller.split(POLLER_SEPARATOR);'),
+    src.includes('const [powerRaw = "", pollerAndMuse = ""] = powerAndPoller.split(POLLER_SEPARATOR);'),
   "render splits usage | stats | power | poller in that order",
 );
 check(!statsRaw.includes("pmset") && !statsRaw.includes("Power'"), "power line does not leak into stats segment");

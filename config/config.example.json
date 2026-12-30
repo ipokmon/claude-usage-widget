@@ -6,6 +6,11 @@
     "enabled": true
   },
 
+  "_muse_help": "Optional. Defaults to true. Set muse.enabled to false to hide the Muse section even when cache/muse-usage.json is present.",
+  "muse": {
+    "enabled": true
+  },
+
   "sessionCookie": "sessionKey=sk-ant-sid01-REPLACE-ME",
 
   "_endpoint_help": "The undocumented internal URL claude.ai calls to render Plan usage limits. Capture it from DevTools > Network, then paste here. Use {orgId} as a placeholder and it will be substituted.",

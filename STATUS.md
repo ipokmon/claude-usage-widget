@@ -1,7 +1,7 @@
 # STATUS: claude-usage-widget
 
-**State:** shipped (live), main at 03de516 (Claude off / Gemini-only)
-**Last session:** 2026-12-28 | **Last QA:** PASS (2026-12-28, R1, 03de516)
+**State:** shipped (live), main with Muse usage section (Claude off / Gemini + Muse, card 358.5px; restart Übersicht if symlink not rebundled)
+**Last session:** 2026-12-30 | **Last QA:** PASS (2026-12-28, R1, 03de516)
 
 ## Working (verified)
 - Live scrape, adaptive polling, two bars: 5-hour and weekly (all models). Verified via live poll + Übersicht mirror 2026-10-19.
@@ -32,6 +32,7 @@
 3. Glance at the tool bubble on the real desktop in daytime (verified only in mirror clones; hidden at night).
 
 ## Session log (newest first, 1-2 lines each)
+- 2026-12-30: Added Muse usage section (`widget/claude-usage.jsx`, `config/config.example.json`, `tools/check-muse.mjs`) reading `cache/muse-usage.json` (weekly % bar in teal `#34B89A`/`#44CBA9` with `resets in`, 5h/7d tokens, `computed_at` sync age, >2h stale mark, `muse.enabled` toggle default `true`, graceful hide on missing/invalid payload). Card height +57px (301.5px -> 358.5px anchored); shifted `infra/server-monitor` `top` 306.5px -> 363.5px; all 10 `tools/check-*.mjs` green + headless Chrome render verified (`+57px` delta).
 - 2026-12-28: Added `claude.enabled: false` toggle (`poller/lib.mjs`, `poller/poll.mjs`, `widget/claude-usage.jsx`) to disable Claude polling while keeping launchd Gemini/stats scans active; enabled it locally (`source: "disabled"`, card collapsed to 301.5px).
 - 2026-12-08: Per-turn `PLANNER_RESPONSE.model` attribution (index v7) so Orchestrator executor turns (`hydrogen`) are weighted at 0.1 instead of inheriting the planner's `neon` selection; `est_5h` dropped 182% -> 44%, `est_7d` 160% -> 48%, `unknown_share` -> 0. Logged 2026-12-08 16:09Z UI readings.
 - 2026-12-02: Built SPEC "Gemini token accuracy & calibration" (token_weights, subagent links, calibrator CLI). All 8 checkers green; R2 QA PASS WITH ISSUES.
