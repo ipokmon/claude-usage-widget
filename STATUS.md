@@ -1,6 +1,6 @@
 # STATUS: claude-usage-widget
 
-**State:** shipped (live), main with Muse 7d-only usage section (Claude off / Gemini + Muse 7d, card 334.5px; restart Übersicht if symlink not rebundled)
+**State:** shipped (live), main with AGY CLI + desktop Gemini tracking (desktop/CLI split subline) and full Muse section (5h + 7d + 24h/Life/Extra; Claude off, card 392.5px, server-monitor top 397.5px; Übersicht restarted and verified live)
 **Last session:** 2026-12-30 | **Last QA:** PASS (2026-12-28, R1, 03de516)
 
 ## Working (verified)
@@ -32,6 +32,7 @@
 3. Glance at the tool bubble on the real desktop in daytime (verified only in mirror clones; hidden at night).
 
 ## Session log (newest first, 1-2 lines each)
+- 2026-12-30: Extended Gemini scanner (`poller/gemini-stats.mjs`, `poller/gemini-stats-lib.mjs`) to include `~/.gemini/antigravity-cli/brain` alongside desktop with `(dev, ino)` + `conversationId` dedupe and per-source `by_source` slices; restored Muse 5h row + added Gemini desktop/CLI split (+17px) and Muse 24h/Life/Extra subline (+41px vs 7d-only; total card 392.5px, `infra/server-monitor` `top: 397.5px`). Verified on real transcripts (5h 0% -> 6%, 7d 6% -> 11%, `unknown_share` 0%), all 10 `tools/check-*.mjs` green, headless Chrome + live Übersicht mirror verified after restart.
 - 2026-12-30: Removed Muse 5h row from `widget/claude-usage.jsx`, keeping Muse 7d only (weekly % bar, resets-in, 7d tokens) with sync-age text, `STALE` chip, and dimming moved onto the 7d row/section; `parseMuseUsage` schema unchanged (`w5h` retained in data). Card height -24px (358.5px -> 334.5px, Muse section +33px); shifted `infra/server-monitor` `top` 363.5px -> 339.5px; updated `tools/check-muse.mjs` and verified all 10 `tools/check-*.mjs`.
 - 2026-12-30: Added Muse usage section (`widget/claude-usage.jsx`, `config/config.example.json`, `tools/check-muse.mjs`) reading `cache/muse-usage.json` (weekly % bar in teal `#34B89A`/`#44CBA9` with `resets in`, 5h/7d tokens, `computed_at` sync age, >2h stale mark, `muse.enabled` toggle default `true`, graceful hide on missing/invalid payload). Card height +57px (301.5px -> 358.5px anchored); shifted `infra/server-monitor` `top` 306.5px -> 363.5px; all 10 `tools/check-*.mjs` green + headless Chrome render verified (`+57px` delta).
 - 2026-12-28: Added `claude.enabled: false` toggle (`poller/lib.mjs`, `poller/poll.mjs`, `widget/claude-usage.jsx`) to disable Claude polling while keeping launchd Gemini/stats scans active; enabled it locally (`source: "disabled"`, card collapsed to 301.5px).

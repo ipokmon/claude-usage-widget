@@ -199,12 +199,26 @@ const museBlock = src.slice(src.indexOf("function MuseSection"), src.indexOf("fu
 check(museBlock.includes("if (!enabled || !muse) return null;"), "MuseSection hides when disabled or missing");
 check(!museBlock.includes(">est<") && !museBlock.includes("cw-gem-chip"), "MuseSection has no EST chip (real subscription allowance)");
 check(museBlock.includes('data-provider="muse"'), "Muse bar sets data-provider=muse");
-check(!museBlock.includes("Muse 5h") && museBlock.includes("Muse 7d"), "MuseSection renders Muse 7d only (no Muse 5h row)");
+check(museBlock.includes("Muse 5h") && museBlock.includes("Muse 7d"), "MuseSection renders both Muse 5h and Muse 7d rows");
 check(
   museBlock.includes("cw-muse-chip") &&
     museBlock.includes("synced ") &&
-    museBlock.includes('data-stale={stale ? "true" : undefined}'),
-  "MuseSection keeps STALE chip, sync-age text, and dimming on the 7d row/section",
+    museBlock.includes('data-stale={stale ? "true" : undefined}') &&
+    museBlock.includes("cw-muse-meta"),
+  "MuseSection keeps STALE chip, sync-age text, dimming, and 24h/lifetime/extra subline",
+);
+const fmtTokens = new Function(`${topLevel("function fmtTokens(", "\n}")}; return fmtTokens;`)();
+const museMetaText = new Function(
+  `${topLevel("function fmtTokens(", "\n}")}\n${topLevel("function museMetaText(", "\n}")}; return museMetaText;`,
+)();
+check(fmtTokens(2000000000) === "2.0B", `fmtTokens(2B) === "2.0B" (got ${fmtTokens(2000000000)})`);
+check(
+  museMetaText(parsed) === "24h 127.9M · Life 749.2M · Extra 0% (2.0B)",
+  `museMetaText renders 24h, lifetime, and extra tokens (got ${museMetaText(parsed)})`,
+);
+check(
+  museMetaText({ ...parsed, w24h: null, lifetime: null, additional_tokens: null }) === "24h — · Life — · Extra —",
+  "museMetaText renders dashes for null fields (never 0)",
 );
 check(src.includes("<MuseSection muse={muse} enabled={museEnabled} />"), "render mounts MuseSection");
 check(!/<>|<\/>/.test(src), "no JSX fragments");
@@ -232,12 +246,20 @@ const px = (re, what) => {
   return Number(m[1]);
 };
 const stackGap = px(/\.cw-metrics \{[^}]*?gap: ([0-9.]+)px/, ".cw-metrics gap");
+const museGap = px(/\.cw-muse \{[^}]*?gap: ([0-9.]+)px/, ".cw-muse gap");
 const museTopH = px(/\.cw-muse-top \{[^}]*?height: ([0-9.]+)px/, ".cw-muse-top height");
 const trackMt = px(/\.cw-muse-row \.cw-track \{ margin-top: ([0-9.]+)px/, ".cw-muse-row .cw-track margin-top");
 const trackH = px(/\.cw-track \{ height: ([0-9.]+)px/, ".cw-track height");
-const museSectionPx = stackGap + (museTopH + trackMt + trackH);
-check(museSectionPx === 33, `Muse section adds exactly 33px (got ${museSectionPx}px)`);
-check(301.5 + museSectionPx === 334.5, "Claude-off anchored card + Muse 7d = 334.5px (server-monitor top: 339.5px)");
+const metaMt = px(/\.cw-muse-meta \{[^}]*?margin-top: ([0-9.]+)px/, ".cw-muse-meta margin-top");
+const metaH = px(/\.cw-muse-meta \{[^}]*?height: ([0-9.]+)px/, ".cw-muse-meta height");
+const gemGap = px(/\.cw-gem \{[^}]*?gap: ([0-9.]+)px/, ".cw-gem gap");
+const splitMt = px(/\.cw-gem-split \{[^}]*?margin-top: (-?[0-9.]+)px/, ".cw-gem-split margin-top");
+const splitH = px(/\.cw-gem-split \{[^}]*?height: ([0-9.]+)px/, ".cw-gem-split height");
+const gemSplitPx = gemGap + splitMt + splitH;
+const museSectionPx = stackGap + museTopH + museGap + (museTopH + trackMt + trackH + metaMt + metaH);
+check(gemSplitPx === 17, `Gemini desktop/CLI split subline adds exactly 17px (got ${gemSplitPx}px)`);
+check(museSectionPx === 74, `Muse full section adds exactly 74px (got ${museSectionPx}px)`);
+check(301.5 + gemSplitPx + museSectionPx === 392.5, "Claude-off anchored card + Gemini split + Muse full = 392.5px (server-monitor top: 397.5px)");
 
 if (failures) {
   console.error(`\n${failures} check(s) failed`);

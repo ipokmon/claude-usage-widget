@@ -367,6 +367,56 @@ export function rangeTotals(entries, fromMs, toMs, incompleteAt = []) {
   return { ...sums, oldest_at: isoOrNull(oldest) };
 }
 
+/**
+ * Totals for a subset of entries (e.g. desktop vs cli) over the exact bounds
+ * of an already-computed window `win`, using the same sumEntries + weightedCount
+ * path so source slices reconcile with the combined window totals (Rule 2, TW6).
+ *
+ * @param {Array} entries
+ * @param {object|null} win  output of geminiWindow / windowTotals / anchoredTotals / sessionAnchoredTotals
+ * @param {number} now
+ * @param {object|null} [weights]
+ */
+export function windowSliceTotals(entries, win, now, weights = null) {
+  if (!win) return null;
+  if (win.mode === "anchored") {
+    if (!win.window_start) {
+      return {
+        input_tokens: 0,
+        cache_read_tokens: 0,
+        output_tokens: 0,
+        total_tokens: 0,
+        non_cache_tokens: 0,
+        ...(weights ? { weighted_tokens: 0 } : {}),
+        turns: 0,
+      };
+    }
+    const startMs = Date.parse(win.window_start);
+    if (Number.isNaN(startMs)) return null;
+    const s = sumEntries(entries, [], (ts) => ts >= startMs && ts <= now, weights);
+    return {
+      input_tokens: s.input_tokens,
+      cache_read_tokens: s.cache_read_tokens,
+      output_tokens: s.output_tokens,
+      total_tokens: s.total_tokens,
+      non_cache_tokens: s.non_cache_tokens,
+      ...(weights ? { weighted_tokens: s.weighted_tokens } : {}),
+      turns: s.turns,
+    };
+  }
+  const from = now - win.window_ms;
+  const s = sumEntries(entries, [], (ts) => ts > from && ts <= now, weights);
+  return {
+    input_tokens: s.input_tokens,
+    cache_read_tokens: s.cache_read_tokens,
+    output_tokens: s.output_tokens,
+    total_tokens: s.total_tokens,
+    non_cache_tokens: s.non_cache_tokens,
+    ...(weights ? { weighted_tokens: s.weighted_tokens } : {}),
+    turns: s.turns,
+  };
+}
+
 const isoOrNull = (ms) => (ms === null ? null : new Date(ms).toISOString());
 
 /**

@@ -369,13 +369,14 @@ function StatsRow({ stats }) {
 /** Poller rescans every 2 minutes; well past that means it stopped. */
 const GEMINI_STALE_MINUTES = 10;
 
-/** 950 -> "950", 9412 -> "9.4k", 142318 -> "142k", 1234567 -> "1.2M". */
+/** 950 -> "950", 9412 -> "9.4k", 142318 -> "142k", 1234567 -> "1.2M", 2000000000 -> "2.0B". */
 function fmtTokens(n) {
   if (typeof n !== "number" || !Number.isFinite(n) || n < 0) return null;
   if (n < 1000) return String(n);
   if (n < 10000) return `${(n / 1000).toFixed(1)}k`;
   if (n < 999500) return `${Math.round(n / 1000)}k`;
-  return `${(n / 1e6).toFixed(1)}M`;
+  if (n < 999500000) return `${(n / 1e6).toFixed(1)}M`;
+  return `${(n / 1e9).toFixed(1)}B`;
 }
 
 const GEMINI_ROWS = [
@@ -411,8 +412,16 @@ function geminiTitle(w, row, est, gemini) {
   } else {
     lines.push("No estimate yet: a config error (below) or a scan from before caps existed.");
   }
+  const bs = gemini.by_source;
+  if (bs && (bs.desktop || bs.cli)) {
+    const d = bs.desktop?.[row.key];
+    const c = bs.cli?.[row.key];
+    lines.push(
+      `Split: Desktop ${d ? `${n(d.turns)} turns (${n(d.total_tokens)} total)` : "n/a"} · CLI ${c ? `${n(c.turns)} turns (${n(c.total_tokens)} total)` : "n/a"}.`,
+    );
+  }
   if (w.partial) lines.push("Partial: a transcript could not be read, or a call had unusable token counts.");
-  lines.push("From this Mac's Antigravity transcripts only.");
+  lines.push("From this Mac's Antigravity desktop and CLI transcripts only.");
   if (gemini.last_error) lines.push(gemini.last_error);
   return lines.join("\n");
 }
@@ -514,6 +523,42 @@ function GeminiSection({ gemini }) {
       {GEMINI_ROWS.map((row) => (
         <GeminiRow key={row.key} row={row} gemini={gemini} />
       ))}
+      <GeminiSplit gemini={gemini} />
+    </div>
+  );
+}
+
+function geminiDisplayField(est) {
+  return est?.status === "ok" && typeof est.basis === "string" ? est.basis : "non_cache_tokens";
+}
+
+function geminiSplitText(gemini, key, est) {
+  const field = geminiDisplayField(est);
+  const d = gemini?.by_source?.desktop?.[key]?.[field];
+  const c = gemini?.by_source?.cli?.[key]?.[field];
+  const fd = typeof d === "number" ? fmtTokens(d) : "—";
+  const fc = typeof c === "number" ? fmtTokens(c) : "—";
+  return `Desk ${fd} · CLI ${fc}`;
+}
+
+function GeminiSplit({ gemini }) {
+  const bs = gemini?.by_source;
+  if (!bs || !bs.cli) return null;
+  const n = (x) => (typeof x === "number" ? x.toLocaleString("en-US") : "—");
+  const line = (label, key) => {
+    const d = bs.desktop?.[key];
+    const c = bs.cli?.[key];
+    return `${label}: Desktop ${d ? `${n(d.turns)} turns (${n(d.total_tokens)} total)` : "n/a"} | CLI ${c ? `${n(c.turns)} turns (${n(c.total_tokens)} total)` : "n/a"}`;
+  };
+  const tip = [
+    "Antigravity desktop vs CLI split (same token unit as the bars above):",
+    line("5h", "w5h"),
+    line("7d", "w7d"),
+  ].join("\n");
+  return (
+    <div className="cw-gem-split" title={tip}>
+      <span>5h {geminiSplitText(gemini, "w5h", gemini.est_5h)}</span>
+      <span>7d {geminiSplitText(gemini, "w7d", gemini.est_7d)}</span>
     </div>
   );
 }
@@ -607,42 +652,77 @@ function museStale(muse, now = Date.now()) {
   return !Number.isFinite(age) || age > MUSE_STALE_MINUTES;
 }
 
-function museRowTitle(muse, stale) {
+function museRowTitle(muse, kind, stale) {
   const n = (x) => (typeof x === "number" ? x.toLocaleString("en-US") : "—");
-  const w = muse.w7d;
-  const basis = muse.weekly.basis ? ` (${muse.weekly.basis})` : "";
-  const resetWhen = fmtWhen(muse.weekly.resets_at);
-  const lines = [
-    `Muse weekly allowance: ${muse.weekly.pct}%${basis}${resetWhen ? `, resets ${resetWhen}` : ""}.`,
-    w
-      ? `Last 7 days: ${n(w.total_tokens)} total tokens (input ${n(w.input_tokens)} + output ${n(w.output_tokens)}).`
-      : "Last 7 days: token count unavailable.",
-  ];
-  if (muse.additional_tokens && muse.additional_tokens.left !== null) {
+  const lines = [];
+  if (kind === "w5h") {
+    const w = muse.w5h;
     lines.push(
-      `Additional tokens: ${muse.additional_tokens.pct_used ?? "—"}% used, ${n(muse.additional_tokens.left)} left.`,
+      w
+        ? `Muse, last 5 hours: ${n(w.total_tokens)} total tokens (input ${n(w.input_tokens)} + output ${n(w.output_tokens)}).`
+        : "Muse, last 5 hours: token count unavailable.",
     );
+    if (muse.w24h) lines.push(`Last 24 hours: ${n(muse.w24h.total_tokens)} total tokens.`);
+    if (muse.lifetime) lines.push(`Lifetime: ${n(muse.lifetime.total_tokens)} total tokens.`);
+    lines.push("No 5h quota bar for Muse; weekly is the subscription allowance.");
+  } else {
+    const w = muse.w7d;
+    const basis = muse.weekly.basis ? ` (${muse.weekly.basis})` : "";
+    const resetWhen = fmtWhen(muse.weekly.resets_at);
+    lines.push(
+      `Muse weekly allowance: ${muse.weekly.pct}%${basis}${resetWhen ? `, resets ${resetWhen}` : ""}.`,
+    );
+    lines.push(
+      w
+        ? `Last 7 days: ${n(w.total_tokens)} total tokens (input ${n(w.input_tokens)} + output ${n(w.output_tokens)}).`
+        : "Last 7 days: token count unavailable.",
+    );
+    if (muse.w24h) lines.push(`Last 24 hours: ${n(muse.w24h.total_tokens)} total tokens.`);
+    if (muse.lifetime) lines.push(`Lifetime: ${n(muse.lifetime.total_tokens)} total tokens.`);
+    if (muse.additional_tokens && (muse.additional_tokens.left !== null || muse.additional_tokens.pct_used !== null)) {
+      lines.push(
+        `Additional tokens: ${muse.additional_tokens.pct_used ?? "—"}% used, ${n(muse.additional_tokens.left)} left.`,
+      );
+    }
   }
   lines.push(`Synced ${fmtAgo(muse.computed_at)}${muse.source ? ` from ${muse.source}` : ""}.`);
   if (stale) lines.push("Stale: last Muse sync is older than 2 hours.");
   return lines.join("\n");
 }
 
+function museMetaText(muse) {
+  const t24 = muse.w24h ? fmtTokens(muse.w24h.total_tokens) : "—";
+  const tLife = muse.lifetime ? fmtTokens(muse.lifetime.total_tokens) : "—";
+  const add = muse.additional_tokens;
+  const addStr =
+    add && (add.left !== null || add.pct_used !== null)
+      ? `Extra ${add.pct_used !== null ? `${Math.round(add.pct_used)}%` : "—"}${add.left !== null ? ` (${fmtTokens(add.left)})` : ""}`
+      : "Extra —";
+  return `24h ${t24} · Life ${tLife} · ${addStr}`;
+}
+
 function MuseSection({ muse, enabled }) {
   if (!enabled || !muse) return null;
   const stale = museStale(muse);
   const reset = fmtReset(muse.weekly.resets_at);
+  const tok5h = muse.w5h ? fmtTokens(muse.w5h.total_tokens) : null;
   const tok7d = muse.w7d ? fmtTokens(muse.w7d.total_tokens) : null;
   const pct = muse.weekly.pct;
-  const ago = fmtAgo(muse.computed_at);
-  const meta = (stale ? [ago, reset] : [reset, `synced ${ago}`]).filter(Boolean).join(" · ");
+  const synced = `synced ${fmtAgo(muse.computed_at)}`;
   return (
     <div className="cw-muse" data-stale={stale ? "true" : undefined}>
-      <div className="cw-muse-row" title={museRowTitle(muse, stale)}>
+      <div className="cw-muse-row" title={museRowTitle(muse, "w5h", stale)}>
+        <div className="cw-muse-top">
+          <span className="cw-muse-label">Muse 5h</span>
+          {stale && <span className="cw-muse-chip">stale</span>}
+          <span className="cw-metric-reset">{synced}</span>
+          <ValueGroup tok={tok5h} pct={null} />
+        </div>
+      </div>
+      <div className="cw-muse-row" title={museRowTitle(muse, "w7d", stale)}>
         <div className="cw-muse-top">
           <span className="cw-muse-label">Muse 7d</span>
-          {stale && <span className="cw-muse-chip">stale</span>}
-          {meta && <span className="cw-metric-reset">{meta}</span>}
+          {reset && <span className="cw-metric-reset">{reset}</span>}
           <ValueGroup tok={tok7d} pct={pct} />
         </div>
         <div className="cw-track">
@@ -653,6 +733,7 @@ function MuseSection({ muse, enabled }) {
             style={{ width: `${Math.max(0, Math.min(100, pct))}%` }}
           />
         </div>
+        <div className="cw-muse-meta">{museMetaText(muse)}</div>
       </div>
     </div>
   );
@@ -1344,19 +1425,31 @@ const CSS = `
   height: 13px; line-height: 13px;
   overflow: hidden; white-space: nowrap;
 }
+/* Desktop-vs-CLI split subline: sits 4px under the 7d pace line (margin-top -5px
+   offsets .cw-gem's 9px gap) at a pinned 13px line, adding exactly 17px when the
+   CLI store exists (Claude-off anchored + split = 318.5px). */
+.cw-gem-split {
+  display: flex; justify-content: space-between; gap: 6px;
+  margin-top: -5px;
+  height: 13px; line-height: 13px;
+  font-size: 10px; color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap; overflow: hidden;
+}
 /* Specificity 0,3,0 beats the shared 0,2,0 warn/crit rules only at "ok". */
 .cw-fill[data-provider="gemini"][data-level="ok"] { background: var(--gemini); }
 
 /* Muse section: externally synced agent usage (cache/muse-usage.json).
    Teal fill distinct from Claude coral and Gemini blue; warn/crit stay shared.
    Height is fixed by construction when visible: 9px .cw-metrics stack gap +
-   24px 7d bar row (15 top + 4 track margin + 5 track) = 33px (0px when
-   hidden). With Claude off and Gemini anchored (301.5px), card ends at
-   334.5px (server-monitor top: 339.5px). */
+   15px 5h token row + 9px inner gap + 41px 7d bar row (15 top + 4 track margin
+   + 5 track + 4 meta margin + 13 meta line) = 74px (0px when hidden). With
+   Claude off, Gemini anchored + CLI split (318.5px), card ends at 392.5px
+   (server-monitor top: 397.5px). */
 .cw-root[data-theme="light"] { --muse: #34B89A; }
 .cw-root[data-theme="dark"]  { --muse: #44CBA9; }
 .cw-muse {
-  display: flex; flex-direction: column;
+  display: flex; flex-direction: column; gap: 9px;
   margin: 0;
 }
 .cw-muse[data-stale="true"] { opacity: 0.5; }
@@ -1372,6 +1465,13 @@ const CSS = `
   text-overflow: ellipsis;
 }
 .cw-muse-row .cw-track { margin-top: 4px; }
+.cw-muse-meta {
+  margin-top: 4px;
+  height: 13px; line-height: 13px;
+  font-size: 10px; color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
 .cw-muse-label { font-size: 12.5px; font-weight: 500; letter-spacing: -0.01em; }
 .cw-muse-chip {
   font-size: 8.5px; font-weight: 600; letter-spacing: 0.05em; line-height: 11px;

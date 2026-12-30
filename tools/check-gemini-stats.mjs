@@ -15,7 +15,7 @@
 // CLAUDE_USAGE_CONFIG / CLAUDE_USAGE_GEMINI_BRAIN / CLAUDE_PROJECTS_DIR before
 // the poller modules are imported, so this never reads real transcripts.
 
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, appendFileSync, symlinkSync, chmodSync, utimesSync, rmSync, statSync, renameSync, readdirSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, appendFileSync, symlinkSync, linkSync, chmodSync, utimesSync, rmSync, statSync, renameSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname, basename } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -973,6 +973,104 @@ try {
     JSON.stringify({ s: r.g.scanned, b: r.g.w5h.by_model })
   );
 
+  // --- CLI store + multi-store dedupe + missing-field honesty -----------------
+  console.log("CLI store & dedupe");
+  const DESK_BRAIN = join(tmp, "desk-brain");
+  const CLI_BRAIN = join(tmp, "cli-brain");
+  mkdirSync(DESK_BRAIN, { recursive: true });
+  mkdirSync(CLI_BRAIN, { recursive: true });
+  const writeSessionIn = (root, id, lines) => {
+    const dir = join(root, id, ".system_generated", "logs");
+    mkdirSync(dir, { recursive: true });
+    const f = join(dir, "transcript.jsonl");
+    writeFileSync(f, `${lines.join("\n")}\n`);
+    return f;
+  };
+  const plannerModel = (ts, inp, cr, out, model) =>
+    JSON.stringify({ type: "PLANNER_RESPONSE", created_at: iso(ts), input_tokens: inp, cache_read_tokens: cr, output_tokens: out, ...(model !== undefined ? { model } : {}) });
+
+  // Desktop-only session (hydrogen)
+  const deskOnly = writeSessionIn(DESK_BRAIN, "desk-1", [plannerModel(NOW - 30 * 60 * 1000, 1000, 2000, 100, "gemini-4-hydrogen-medium")]);
+  // CLI-only session (neon, matching real agy -p format)
+  writeSessionIn(CLI_BRAIN, "cli-1", [plannerModel(NOW - 20 * 60 * 1000, 5000, 10000, 500, "gemini-4-neon-high")]);
+  // Overlapping conversation id: desktop has 1 turn, CLI has 2 turns (larger size -> CLI wins, no double count)
+  writeSessionIn(DESK_BRAIN, "shared-conv", [plannerModel(NOW - 40 * 60 * 1000, 400, 0, 40, "gemini-4-neon-high")]);
+  writeSessionIn(CLI_BRAIN, "shared-conv", [
+    plannerModel(NOW - 40 * 60 * 1000, 400, 0, 40, "gemini-4-neon-high"),
+    plannerModel(NOW - 10 * 60 * 1000, 600, 1000, 60, "gemini-4-neon-high"),
+  ]);
+  // Hardlink across stores under a different id -> deduped by (dev, ino)
+  const hardDir = join(CLI_BRAIN, "hardlink-copy", ".system_generated", "logs");
+  mkdirSync(hardDir, { recursive: true });
+  linkSync(deskOnly, join(hardDir, "transcript.jsonl"));
+  // CLI record without model (must map honestly to unknown + surface in unknown_share)
+  writeSessionIn(CLI_BRAIN, "cli-nomodel", [plannerModel(NOW - 15 * 60 * 1000, 200, 300, 50)]);
+  // CLI record lacking cache_read_tokens (must NOT fabricate 0; counted incomplete + flags partial)
+  writeSessionIn(CLI_BRAIN, "cli-nocr", [JSON.stringify({ type: "PLANNER_RESPONSE", created_at: iso(NOW - 2 * 24 * H), input_tokens: 777, output_tokens: 77, model: "gemini-4-neon-high" })]);
+
+  const dualSources = [
+    { source: "desktop", dir: DESK_BRAIN },
+    { source: "cli", dir: CLI_BRAIN },
+  ];
+  writeFileSync(
+    CONFIG,
+    JSON.stringify({
+      gemini: {
+        cap_5h_tokens: 100000,
+        cap_7d_tokens: 500000,
+        reset_5h_at: iso(NOW + 2 * H),
+        reset_7d_at: iso(NOW + 3 * 24 * H),
+        token_weights: { input: 1, cache_read: 0.1, output: 4 },
+        model_weights: { carbon: 1, hydrogen: 0.12, neon: 0.15, unknown: 0.12 },
+      },
+    }),
+  );
+  const dual = scan.computeGemini(NOW, dualSources);
+  check("dual store: status ok, 2 duplicates skipped (shared-conv + hardlink)", dual.status === "ok" && dual.scanned.duplicates_skipped === 2 && dual.scanned.files === 5, JSON.stringify(dual.scanned));
+  // 5h expected: desk-1 (1000/2000/100) + cli-1 (5000/10000/500) + shared-conv CLI 2 turns (1000/1000/100) + cli-nomodel (200/300/50) = 5 turns
+  // input=7200, cache_read=13300, output=750, total=21250, non_cache=7950
+  check(
+    "dual store: combined 5h sums desktop + CLI without double-counting shared-conv or hardlink",
+    dual.w5h.turns === 5 && dual.w5h.input_tokens === 7200 && dual.w5h.cache_read_tokens === 13300 && dual.w5h.output_tokens === 750 && dual.w5h.total_tokens === 21250,
+    JSON.stringify(dual.w5h),
+  );
+  check(
+    "dual store: by_source slices reconcile exactly with combined window totals",
+    dual.by_source?.desktop?.w5h?.turns === 1 &&
+      dual.by_source?.cli?.w5h?.turns === 4 &&
+      dual.by_source.desktop.w5h.total_tokens + dual.by_source.cli.w5h.total_tokens === dual.w5h.total_tokens &&
+      dual.by_source.desktop.w5h.non_cache_tokens + dual.by_source.cli.w5h.non_cache_tokens === dual.w5h.non_cache_tokens &&
+      dual.by_source.desktop.w7d.total_tokens + dual.by_source.cli.w7d.total_tokens === dual.w7d.total_tokens,
+    JSON.stringify(dual.by_source),
+  );
+  check(
+    "dual store: CLI record with no model maps honestly to unknown and sets unknown_share = 550/21250",
+    dual.w5h.by_model.unknown?.turns === 1 && dual.w5h.by_model.neon?.turns === 3 && dual.w5h.by_model.hydrogen?.turns === 1 && dual.w5h.unknown_share === 550 / 21250,
+    JSON.stringify({ bm: dual.w5h.by_model, u: dual.w5h.unknown_share }),
+  );
+  check(
+    "dual store: CLI record lacking cache_read_tokens is skipped (incomplete=1, 7d partial=true, 5h partial=false)",
+    dual.scanned.incomplete === 1 && dual.w7d.partial === true && dual.w5h.partial === false && dual.w7d.incomplete === 1,
+    JSON.stringify({ inc: dual.scanned.incomplete, p5: dual.w5h.partial, p7: dual.w7d.partial }),
+  );
+  // CLI-only machine (desktop brain absent -> desktop is null, not zero; status still ok)
+  const cliOnly = scan.computeGemini(NOW, [
+    { source: "desktop", dir: join(tmp, "missing-desktop") },
+    { source: "cli", dir: CLI_BRAIN },
+  ]);
+  check(
+    "CLI-only machine: status ok, desktop slice is null (not zero), cli slice populated",
+    cliOnly.status === "ok" && cliOnly.by_source.desktop === null && cliOnly.by_source.cli?.w5h?.turns >= 4,
+    JSON.stringify(cliOnly.by_source),
+  );
+  // Neither store exists -> status no_source
+  const neither = scan.computeGemini(NOW, [
+    { source: "desktop", dir: join(tmp, "missing-desktop") },
+    { source: "cli", dir: join(tmp, "missing-cli") },
+  ]);
+  check("both stores absent -> status no_source", neither.status === "no_source" && neither.w5h === null && neither.w7d === null);
+  rmSync(CONFIG);
+
   // --- poll.mjs wiring --------------------------------------------------------
   console.log("poll.mjs");
   const poll = readFileSync(join(ROOT, "poller", "poll.mjs"), "utf8");
@@ -1088,8 +1186,9 @@ try {
 
   const fmtSrc = src.slice(src.indexOf("function fmtTokens"), src.indexOf("const GEMINI_ROWS"));
   const fmtTokens = new Function(`${fmtSrc}; return fmtTokens;`)();
-  const cases = [[950, "950"], [9412, "9.4k"], [142318, "142k"], [999499, "999k"], [999500, "1.0M"], [1234567, "1.2M"], [null, null], [-1, null]];
+  const cases = [[950, "950"], [9412, "9.4k"], [142318, "142k"], [999499, "999k"], [999500, "1.0M"], [1234567, "1.2M"], [2000000000, "2.0B"], [null, null], [-1, null]];
   for (const [n, want] of cases) check(`fmtTokens(${n}) = ${want}`, fmtTokens(n) === want, fmtTokens(n));
+  check("GeminiSection renders GeminiSplit", src.includes("<GeminiSplit gemini={gemini} />") && cssBody.includes(".cw-gem-split"));
 } finally {
   rmSync(tmp, { recursive: true, force: true });
 }

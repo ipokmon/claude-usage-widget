@@ -45,6 +45,7 @@ import { updateEntry, effective } from "./jsonl-tail.mjs";
 import {
   GEMINI_CODEC,
   geminiWindow,
+  windowSliceTotals,
   geminiPace,
   readCalibration,
   readResetAnchors,
@@ -60,6 +61,20 @@ import { buildLinkMap, makeModelResolver } from "./gemini-links.mjs";
 
 export const BRAIN_DIR =
   process.env.CLAUDE_USAGE_GEMINI_BRAIN || join(homedir(), ".gemini", "antigravity", "brain");
+// Antigravity CLI (`agy -p`) writes transcripts in its own brain store.
+// When tests isolate CLAUDE_USAGE_GEMINI_BRAIN without setting
+// CLAUDE_USAGE_GEMINI_CLI_BRAIN, leave CLI unset so isolated fixtures never
+// silently scan real CLI transcripts.
+export const CLI_BRAIN_DIR =
+  process.env.CLAUDE_USAGE_GEMINI_CLI_BRAIN !== undefined
+    ? process.env.CLAUDE_USAGE_GEMINI_CLI_BRAIN || null
+    : process.env.CLAUDE_USAGE_GEMINI_BRAIN !== undefined
+      ? null
+      : join(homedir(), ".gemini", "antigravity-cli", "brain");
+export const BRAIN_SOURCES = Object.freeze([
+  { source: "desktop", dir: BRAIN_DIR },
+  ...(CLI_BRAIN_DIR ? [{ source: "cli", dir: CLI_BRAIN_DIR }] : []),
+]);
 const STATS_PATH = join(dirname(CACHE_PATH), "stats.json");
 export const INDEX_PATH = join(dirname(CACHE_PATH), "gemini-index.json");
 // v5 adds subagent spawns / links to each file's parse and the derived
@@ -122,9 +137,72 @@ export function listGeminiTranscripts(root, now) {
       skippedOld += 1;
       continue;
     }
-    files.push({ path: p, ino: st.ino, mtimeMs: st.mtimeMs, size: st.size });
+    files.push({ path: p, dev: st.dev, ino: st.ino, mtimeMs: st.mtimeMs, size: st.size });
   }
   return { files, skippedOld, symlinks };
+}
+
+/**
+ * Tie-breaker when the same conversation id exists in more than one store
+ * (desktop + cli): keep the larger (more complete append-only) transcript,
+ * then the newer mtime, then earlier source order (desktop before cli).
+ */
+function preferTranscript(candidate, current) {
+  if (candidate.size !== current.size) return candidate.size > current.size;
+  if (candidate.mtimeMs !== current.mtimeMs) return candidate.mtimeMs > current.mtimeMs;
+  return candidate.order < current.order;
+}
+
+/**
+ * List transcripts across all configured Antigravity stores (desktop + CLI)
+ * and dedupe so overlapping stores never double-count a conversation or
+ * hardlinked file. Returns null only when none of the source dirs exist.
+ *
+ * @param {Array<{ source: string, dir: string }>} sources
+ * @param {number} now
+ */
+export function listGeminiSources(sources, now) {
+  let anySource = false;
+  let skippedOld = 0;
+  let symlinks = 0;
+  let duplicates = 0;
+  const bySource = {};
+  const byDevIno = new Set();
+  const byId = new Map();
+
+  sources.forEach(({ source, dir }, order) => {
+    const res = listGeminiTranscripts(dir, now);
+    if (!res) {
+      bySource[source] = { exists: false, files: 0, skipped_old: 0, symlinks_skipped: 0 };
+      return;
+    }
+    anySource = true;
+    skippedOld += res.skippedOld;
+    symlinks += res.symlinks;
+    bySource[source] = { exists: true, files: 0, skipped_old: res.skippedOld, symlinks_skipped: res.symlinks };
+    for (const f of res.files) {
+      const devIno = `${f.dev}:${f.ino}`;
+      if (byDevIno.has(devIno)) {
+        duplicates += 1;
+        continue;
+      }
+      byDevIno.add(devIno);
+      const id = conversationIdFor(f.path);
+      const item = { ...f, id, source, order };
+      const prev = byId.get(id);
+      if (!prev) {
+        byId.set(id, item);
+      } else {
+        duplicates += 1;
+        if (preferTranscript(item, prev)) byId.set(id, item);
+      }
+    }
+  });
+
+  if (!anySource) return null;
+  const files = [...byId.values()].map(({ order: _order, ...rest }) => rest);
+  for (const f of files) bySource[f.source].files += 1;
+  return { files, skippedOld, symlinks, duplicates, bySource };
 }
 
 function readJson(path) {
@@ -183,14 +261,15 @@ const isPlainObject = (v) => v !== null && typeof v === "object" && !Array.isArr
  *
  * @returns {object|null}  null when the brain dir does not exist
  */
-export function scanGemini(now) {
-  const listed = listGeminiTranscripts(BRAIN_DIR, now);
+export function scanGemini(now, sources = BRAIN_SOURCES) {
+  const listed = listGeminiSources(sources, now);
   if (!listed) return null;
 
   const idx = readJson(INDEX_PATH);
   const valid = idx?.version === INDEX_VERSION && isPlainObject(idx.files);
   const prev = valid ? idx.files : {};
   const files = {};
+  const sourceById = new Map();
   const unreadable = [];
   let reparsed = 0;
   let tailed = 0;
@@ -200,12 +279,15 @@ export function scanGemini(now) {
     try {
       const { entry, mode } = updateEntry(f.path, f, old, GEMINI_CODEC);
       files[f.path] = entry;
+      sourceById.set(f.id, f.source);
       if (mode === "full") reparsed += 1;
       else if (mode === "append") tailed += 1;
     } catch (e) {
       unreadable.push(`${f.path}: ${e.message}`);
-      if (old) files[f.path] = old; // last good parse beats nothing
-      else missingFiles += 1;
+      if (old) {
+        files[f.path] = old; // last good parse beats nothing
+        sourceById.set(f.id, f.source);
+      } else missingFiles += 1;
     }
   }
   // Only listed (in-window) files are kept, so the index prunes itself. With
@@ -238,6 +320,10 @@ export function scanGemini(now) {
 
   const resolver = makeModelResolver(parsedById, links);
   const entries = [];
+  const entriesBySource = {};
+  for (const [src, info] of Object.entries(listed.bySource)) {
+    if (info.exists) entriesBySource[src] = [];
+  }
   const replies = [];
   const tools = [];
   const incompleteAt = [];
@@ -247,18 +333,20 @@ export function scanGemini(now) {
   let unmappedHints = 0;
   let linksResolved = 0;
   for (const [id, f] of parsedById) {
+    const srcBucket = entriesBySource[sourceById.get(id)] ?? null;
     // One resolution per file, and only for a file with untagged calls.
     let fileModel = null;
     for (const e of f.entries) {
-      if (e[4]) {
-        entries.push(e);
-        continue;
+      let row = e;
+      if (!e[4]) {
+        if (fileModel === null) {
+          fileModel = resolver.resolve(id);
+          if (resolver.viaLink.has(id)) linksResolved += 1;
+        }
+        row = [e[0], e[1], e[2], e[3], fileModel];
       }
-      if (fileModel === null) {
-        fileModel = resolver.resolve(id);
-        if (resolver.viaLink.has(id)) linksResolved += 1;
-      }
-      entries.push([e[0], e[1], e[2], e[3], fileModel]);
+      entries.push(row);
+      if (srcBucket) srcBucket.push(row);
     }
     for (const ts of f.replies) replies.push(ts);
     for (const t of f.tools) tools.push(t);
@@ -271,6 +359,7 @@ export function scanGemini(now) {
   return {
     listed,
     entries,
+    entriesBySource,
     replies,
     tools,
     incompleteAt,
@@ -292,21 +381,21 @@ export function scanGemini(now) {
 }
 
 /** Rescan changed transcripts, then sum both windows from the merged index. */
-export function computeGemini(now = Date.now()) {
+export function computeGemini(now = Date.now(), sources = BRAIN_SOURCES) {
   const { calibration, anchors, error: configError } = readGeminiConfig();
   const base = {
     schema: 1,
     computed_at: new Date(now).toISOString(),
-    scope: "this Mac's Antigravity transcripts",
+    scope: "this Mac's Antigravity desktop and CLI transcripts",
     calibration,
     reset_anchors: anchors,
   };
-  const scan = scanGemini(now);
+  const scan = scanGemini(now, sources);
   if (!scan) {
     // Null, not zero: with no transcript dir there is nothing to count.
     return { ...base, status: "no_source", w5h: null, w7d: null, pace_7d: null, last_error: configError };
   }
-  const { listed, entries, replies, tools, incompleteAt, incomplete, badLines, missingFiles, unreadable, reparsed, tailed } = scan;
+  const { listed, entries, entriesBySource, replies, tools, incompleteAt, incomplete, badLines, missingFiles, unreadable, reparsed, tailed } = scan;
 
   // An unread file, an undated call with unusable counts (it could be in any
   // window), or a dated one inside this window means the sums undercount; say
@@ -321,6 +410,18 @@ export function computeGemini(now = Date.now()) {
   const w7d = windowFor(WINDOW_7D_MS, anchors.reset_7d_at);
   const est5h = estimateFor(w5h, capFor(calibration, configError, "cap_5h_tokens"));
   const est7d = estimateFor(w7d, capFor(calibration, configError, "cap_7d_tokens"));
+  // Per-source slices over the exact same window bounds; absent store -> null (Rule 1).
+  const sourceSlice = (key) =>
+    listed.bySource[key]?.exists
+      ? {
+          w5h: windowSliceTotals(entriesBySource[key] ?? [], w5h, now, weights),
+          w7d: windowSliceTotals(entriesBySource[key] ?? [], w7d, now, weights),
+        }
+      : null;
+  const bySource = {
+    desktop: sourceSlice("desktop"),
+    cli: sourceSlice("cli"),
+  };
   const errors = [configError, unreadable.length ? `${unreadable.length} transcript(s) unreadable` : null].filter(Boolean);
 
   return {
@@ -328,6 +429,7 @@ export function computeGemini(now = Date.now()) {
     status: "ok",
     w5h,
     w7d,
+    by_source: bySource,
     est_5h: est5h,
     est_7d: est7d,
     pace_7d: geminiPace(w7d, est7d, now),
@@ -340,6 +442,8 @@ export function computeGemini(now = Date.now()) {
       tailed,
       skipped_old: listed.skippedOld,
       symlinks_skipped: listed.symlinks,
+      duplicates_skipped: listed.duplicates,
+      by_source: listed.bySource,
       entries: entries.length,
       bad_lines: badLines,
       incomplete,
@@ -355,13 +459,13 @@ export function computeGemini(now = Date.now()) {
  * merge it into stats.json, leaving every other key alone. A failure keeps the
  * previous numbers with the error recorded on them. Returns the error or null.
  */
-export function runGeminiIfDue(now = Date.now(), { force = false } = {}) {
+export function runGeminiIfDue(now = Date.now(), { force = false, sources = BRAIN_SOURCES } = {}) {
   const stats = readJson(STATS_PATH) ?? {};
   const prev = stats.gemini ?? null;
   const age = now - Date.parse(prev?.computed_at ?? "");
   if (!force && age >= 0 && age < GEMINI_INTERVAL_MS) return null;
   try {
-    writeJsonAtomic(STATS_PATH, { ...stats, gemini: computeGemini(now) });
+    writeJsonAtomic(STATS_PATH, { ...stats, gemini: computeGemini(now, sources) });
     return null;
   } catch (e) {
     const msg = `gemini scan failed: ${e.message}`;
