@@ -55,7 +55,8 @@ export const command =
   `case $? in 0) echo loaded;; 113) echo unloaded;; *) echo unknown;; esac; ` +
   `echo '${MUSE_CFG_SEPARATOR}'; ` +
   `/usr/bin/jq -r 'if (type == "object") and (.muse | type) == "object" and .muse.enabled == false then "false" else "true" end' "${PROJECT}/config/config.json" 2>/dev/null || echo true; ` +
-  `echo; echo '${MUSE_SEPARATOR}'; cat "${PROJECT}/cache/muse-usage.json" 2>/dev/null || echo null`;
+  `echo; echo '${MUSE_SEPARATOR}'; cat "${PROJECT}/cache/muse-usage.json" 2>/dev/null || echo null; ` +
+  `echo; echo '${MUSE_SEPARATOR}'; cat "${PROJECT}/cache/muse-usage.last-good.json" 2>/dev/null || echo null`;
 
 // The render tick, not the fetch tick. This only re-reads a ~1KB local file,
 // so the cost is nil, and halving it halves the tail latency between the poller
@@ -573,6 +574,10 @@ function GeminiSplit({ gemini }) {
 
 /** Muse updates piggyback on active chats; older than 2h counts as stale. */
 const MUSE_STALE_MINUTES = 120;
+/** computed_at more than 5m in the future counts as clock skew (treated as stale). */
+const MUSE_FUTURE_SKEW_MINUTES = 5;
+/** resets_at more than 15m in the past stops claiming "resetting now". */
+const MUSE_RESET_GRACE_MINUTES = 15;
 
 /** True unless config.json explicitly sets muse.enabled = false. */
 function museEnabledFor(text) {
@@ -593,8 +598,8 @@ function museWindow(w) {
 
 /**
  * Parse and validate cache/muse-usage.json (schema 1). Returns null when the
- * file is missing, unreadable, or fails shape validation so the Muse section
- * hides gracefully without ever breaking the card.
+ * file is missing, unreadable, or fails shape validation so the caller can
+ * fall back to cache/muse-usage.last-good.json or render the no-sync row.
  */
 function parseMuseUsage(raw) {
   const text = (raw || "").trim();
@@ -644,17 +649,155 @@ function parseMuseUsage(raw) {
   };
 }
 
+/**
+ * Pick the primary Muse feed when valid, otherwise fall back read-only to
+ * cache/muse-usage.last-good.json if present and valid.
+ */
+function selectMuseFeed(primaryRaw, fallbackRaw) {
+  const primary = parseMuseUsage(primaryRaw);
+  if (primary) return { muse: primary, fallback: false };
+  const lastGood = parseMuseUsage(fallbackRaw);
+  if (lastGood) return { muse: lastGood, fallback: true };
+  return { muse: null, fallback: false };
+}
+
 function museAgeMinutes(muse, now = Date.now()) {
   return (now - Date.parse(muse?.computed_at ?? "")) / 60000;
 }
 
-/** Stale when strictly older than 2h (120 min), or timestamp is invalid. */
-function museStale(muse, now = Date.now()) {
+/** Strictly more than 5 minutes in the future. */
+function museFutureSkew(muse, now = Date.now()) {
   const age = museAgeMinutes(muse, now);
-  return !Number.isFinite(age) || age > MUSE_STALE_MINUTES;
+  return Number.isFinite(age) && age < -MUSE_FUTURE_SKEW_MINUTES;
 }
 
-function museRowTitle(muse, stale) {
+/** Stale when strictly older than 2h (120 min), >5m in the future, or timestamp is invalid. */
+function museStale(muse, now = Date.now()) {
+  const age = museAgeMinutes(muse, now);
+  return !Number.isFinite(age) || age > MUSE_STALE_MINUTES || age < -MUSE_FUTURE_SKEW_MINUTES;
+}
+
+/** True when weekly.resets_at is valid and strictly more than 15 minutes in the past. */
+function museResetPassed(muse, now = Date.now()) {
+  const iso = muse?.weekly?.resets_at;
+  if (!iso) return false;
+  const t = Date.parse(iso);
+  if (!Number.isFinite(t)) return false;
+  return now - t > MUSE_RESET_GRACE_MINUTES * 60000;
+}
+
+function fmtMuseDuration(absMins) {
+  if (absMins < 60) return `${absMins}m`;
+  const h = Math.floor(absMins / 60);
+  if (h < 24) return `${h}h`;
+  return `${Math.floor(h / 24)}d`;
+}
+
+/**
+ * Honest relative time for Muse timestamps: reports future skew (>5m ahead)
+ * as "<dur> ahead" instead of masking it as "just now".
+ */
+function fmtMuseAgo(iso, now = Date.now()) {
+  if (!iso) return "never";
+  const t = Date.parse(iso);
+  if (!Number.isFinite(t)) return "unknown";
+  const diffMs = now - t;
+  if (diffMs < -MUSE_FUTURE_SKEW_MINUTES * 60000) {
+    return `${fmtMuseDuration(Math.max(1, Math.round(-diffMs / 60000)))} ahead`;
+  }
+  const mins = Math.round(diffMs / 60000);
+  if (mins < 1) return "just now";
+  return `${fmtMuseDuration(mins)} ago`;
+}
+
+function fmtMuseReset(iso, now = Date.now()) {
+  if (!iso) return null;
+  const t = Date.parse(iso);
+  if (!Number.isFinite(t)) return null;
+  const diff = t - now;
+  if (diff <= 0) return "resetting now";
+  const mins = Math.round(diff / 60000);
+  const h = Math.floor(mins / 60);
+  const m = mins % 60;
+  if (h >= 24) return `resets in ${Math.floor(h / 24)}d ${h % 24}h`;
+  if (h > 0) return `resets in ${h}h ${m}m`;
+  return `resets in ${m}m`;
+}
+
+/**
+ * Pure state machine for the Muse 7d row so every failure mode is legible and
+ * testable at pinned `now`: fresh, stale (>120m), reset_passed (>15m past),
+ * clock (>5m future), fallback (last-good read-only), and no_sync (placeholder).
+ */
+function museDisplayState(muse, { fallback = false, now = Date.now() } = {}) {
+  if (!muse) {
+    return {
+      kind: "no_sync",
+      stale: true,
+      resetPassed: false,
+      futureSkew: false,
+      fallback: false,
+      chip: "no sync",
+      meta: "feed missing or invalid",
+      pct: null,
+      tok7d: null,
+    };
+  }
+  const futureSkew = museFutureSkew(muse, now);
+  const resetPassed = museResetPassed(muse, now);
+  const ageStale = museStale(muse, now);
+  const stale = fallback || ageStale;
+  const ago = fmtMuseAgo(muse.computed_at, now);
+  const reset = fmtMuseReset(muse.weekly.resets_at, now);
+  const resetMeta = resetPassed
+    ? `reset was ${fmtMuseAgo(muse.weekly.resets_at, now)} · synced ${ago}`
+    : null;
+
+  let kind;
+  let chip;
+  let meta;
+  if (fallback) {
+    kind = "fallback";
+    chip = "stale";
+    meta = resetMeta ?? (futureSkew ? [`synced ${ago}`, reset] : [ago, reset]).filter(Boolean).join(" · ");
+  } else if (futureSkew) {
+    kind = "clock";
+    chip = "clock?";
+    meta = resetMeta ?? [`synced ${ago}`, reset].filter(Boolean).join(" · ");
+  } else if (resetPassed) {
+    kind = "reset_passed";
+    chip = "reset passed";
+    meta = resetMeta;
+  } else if (ageStale) {
+    kind = "stale";
+    chip = "stale";
+    meta = [ago, reset].filter(Boolean).join(" · ");
+  } else {
+    kind = "fresh";
+    chip = null;
+    meta = [reset, `synced ${ago}`].filter(Boolean).join(" · ");
+  }
+
+  return {
+    kind,
+    stale,
+    resetPassed,
+    futureSkew,
+    fallback,
+    chip,
+    meta,
+    pct: muse.weekly.pct,
+    tok7d: muse.w7d ? fmtTokens(muse.w7d.total_tokens) : null,
+  };
+}
+
+function museRowTitle(muse, state, now = Date.now()) {
+  if (!muse) {
+    return [
+      "Muse weekly usage unavailable: cache/muse-usage.json is missing, unreadable, or invalid.",
+      "Muse writes cache/muse-usage.json externally from its VM; this widget only reads it.",
+    ].join("\n");
+  }
   const n = (x) => (typeof x === "number" ? x.toLocaleString("en-US") : "—");
   const w = muse.w7d;
   const basis = muse.weekly.basis ? ` (${muse.weekly.basis})` : "";
@@ -665,35 +808,48 @@ function museRowTitle(muse, stale) {
       ? `Last 7 days: ${n(w.total_tokens)} total tokens (input ${n(w.input_tokens)} + output ${n(w.output_tokens)}).`
       : "Last 7 days: token count unavailable.",
   ];
-  lines.push(`Synced ${fmtAgo(muse.computed_at)}${muse.source ? ` from ${muse.source}` : ""}.`);
-  if (stale) lines.push("Stale: last Muse sync is older than 2 hours.");
+  lines.push(`Synced ${fmtMuseAgo(muse.computed_at, now)}${muse.source ? ` from ${muse.source}` : ""}.`);
+  if (state.fallback) {
+    lines.push("Fallback: primary cache/muse-usage.json is missing or invalid; showing cache/muse-usage.last-good.json.");
+  }
+  if (state.futureSkew) {
+    lines.push("Clock skew: Muse computed_at is more than 5 minutes in the future (treated as stale).");
+  } else if (state.stale && !state.fallback) {
+    lines.push("Stale: last Muse sync is older than 2 hours.");
+  }
+  if (state.resetPassed) {
+    lines.push(`Reset passed: weekly reset was ${fmtMuseAgo(muse.weekly.resets_at, now)}; awaiting fresh post-reset sync.`);
+  }
   return lines.join("\n");
 }
 
-function MuseSection({ muse, enabled }) {
-  if (!enabled || !muse) return null;
-  const stale = museStale(muse);
-  const reset = fmtReset(muse.weekly.resets_at);
-  const tok7d = muse.w7d ? fmtTokens(muse.w7d.total_tokens) : null;
-  const pct = muse.weekly.pct;
-  const ago = fmtAgo(muse.computed_at);
-  const meta = (stale ? [ago, reset] : [reset, `synced ${ago}`]).filter(Boolean).join(" · ");
+function MuseSection({ muse, fallback, enabled }) {
+  if (!enabled) return null;
+  const now = Date.now();
+  const state = museDisplayState(muse, { fallback, now });
   return (
-    <div className="cw-muse" data-stale={stale ? "true" : undefined}>
-      <div className="cw-muse-row" title={museRowTitle(muse, stale)}>
+    <div
+      className="cw-muse"
+      data-stale={state.stale ? "true" : undefined}
+      data-reset-passed={state.resetPassed ? "true" : undefined}
+      data-state={state.kind}
+    >
+      <div className="cw-muse-row" title={museRowTitle(muse, state, now)}>
         <div className="cw-muse-top">
           <span className="cw-muse-label">Muse 7d</span>
-          {stale && <span className="cw-muse-chip">stale</span>}
-          {meta && <span className="cw-metric-reset">{meta}</span>}
-          <ValueGroup tok={tok7d} pct={pct} />
+          {state.chip && <span className="cw-muse-chip">{state.chip}</span>}
+          {state.meta && <span className="cw-metric-reset">{state.meta}</span>}
+          <ValueGroup tok={state.tok7d} pct={state.pct} />
         </div>
         <div className="cw-track">
-          <div
-            className="cw-fill"
-            data-provider="muse"
-            data-level={levelFor(pct)}
-            style={{ width: `${Math.max(0, Math.min(100, pct))}%` }}
-          />
+          {typeof state.pct === "number" && (
+            <div
+              className="cw-fill"
+              data-provider="muse"
+              data-level={levelFor(state.pct)}
+              style={{ width: `${Math.max(0, Math.min(100, state.pct))}%` }}
+            />
+          )}
         </div>
       </div>
     </div>
@@ -975,11 +1131,15 @@ export const render = ({ output }) => {
   const [statsRaw = "", powerAndPoller = ""] = rest.split(POWER_SEPARATOR);
   const [powerRaw = "", pollerAndMuse = ""] = powerAndPoller.split(POLLER_SEPARATOR);
   const [pollerRaw = "", museAndCfg = ""] = pollerAndMuse.split(MUSE_CFG_SEPARATOR);
-  const [museCfgRaw = "", museRaw = ""] = museAndCfg.split(MUSE_SEPARATOR);
+  const museParts = museAndCfg.split(MUSE_SEPARATOR);
+  const museCfgRaw = museParts[0] ?? "";
+  const museRaw = museParts.length > 2 ? museParts.slice(1, -1).join(MUSE_SEPARATOR) : (museParts[1] ?? "");
+  const museFallbackRaw = museParts.length > 2 ? (museParts[museParts.length - 1] ?? "") : "";
   const power = powerSourceFor(powerRaw);
   const museEnabled = museEnabledFor(museCfgRaw);
-  const muse = museEnabled ? parseMuseUsage(museRaw) : null;
-  const showMuse = Boolean(muse);
+  const museFeed = museEnabled ? selectMuseFeed(museRaw, museFallbackRaw) : { muse: null, fallback: false };
+  const muse = museFeed.muse;
+  const showMuse = museEnabled;
   const raw = usageRaw.trim();
   if (raw) {
     try {
@@ -1119,7 +1279,7 @@ export const render = ({ output }) => {
             })}
 
           <GeminiSection gemini={stats?.gemini} />
-          <MuseSection muse={muse} enabled={museEnabled} />
+          <MuseSection muse={muse} fallback={museFeed.fallback} enabled={museEnabled} />
         </div>
 
         {/* trivia strip under all four bars, right above the room */}
@@ -1416,6 +1576,8 @@ const CSS = `
   margin: 0;
 }
 .cw-muse[data-stale="true"] { opacity: 0.5; }
+.cw-muse[data-reset-passed="true"]:not([data-stale="true"]) .cw-metric-pct,
+.cw-muse[data-reset-passed="true"]:not([data-stale="true"]) .cw-fill { opacity: 0.5; }
 .cw-muse-top {
   display: flex; align-items: center; gap: 6px;
   height: 15px; line-height: 15px; overflow: hidden;
